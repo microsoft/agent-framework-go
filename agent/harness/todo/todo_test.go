@@ -118,6 +118,24 @@ func TestProvide_ReturnsToolsAndInstructions(t *testing.T) {
 	}
 }
 
+func TestAddTodos_EmptyBatchEncodesAsArray(t *testing.T) {
+	_, opts, err := invokeProvider(todo.New(nil), t.Context(), nil, sessionOpts()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := todoTool(t, opts, "todos_add").Call(t.Context(), `{"todos":[]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(result) != "[]" {
+		t.Errorf("todos_add result = %s, want []", result)
+	}
+}
+
 // 2. AddTodos_CreatesSingleItem
 func TestAddTodos_CreatesSingleItem(t *testing.T) {
 	p := todo.New(nil)
