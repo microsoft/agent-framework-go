@@ -68,46 +68,61 @@ func CreateMessageIndex(messages []*message.Message, tokenCounter TokenCounter) 
 	return index
 }
 
-// Update incrementally appends new messages or rebuilds the index when the existing prefix changed.
-//
-// Existing groups and exclusion state are preserved when the previous last processed message is still
-// present. If the message list was replaced or trimmed before that point, the index is rebuilt.
+// Update appends new messages from either the full history or the compacted
+// projection. For partially trimmed histories it looks for the last processed
+// message and rebuilds the index if that boundary was lost.
 func (index *MessageIndex) Update(messages []*message.Message) {
-	if len(messages) == 0 {
-		index.Groups = nil
-		index.currentTurn = 0
-		index.lastProcessedMessage = nil
+	// Either history can be a prefix of the other, for example when the
+	// projection ends with a generated summary. Consume the longer match.
+	n := index.matchingPrefixLength(messages, (*MessageGroup).isRaw)
+	if n < len(messages) {
+		n = max(n, index.matchingPrefixLength(messages, (*MessageGroup).isIncluded))
+	}
+	if n > 0 {
+		index.appendFromMessages(messages, n)
 		return
 	}
-	processedMessageCount := index.includedRawMessageCount()
-	// Locate where the already-processed prefix ends. lastProcessedMessage sits
-	// at index processedMessageCount-1 when nothing earlier was trimmed, so check
-	// that expected position first. Matching only the last occurrence of its
-	// content would latch the boundary onto a later duplicate when a message is
-	// repeated (e.g. a user re-sending "continue"), silently dropping the turns
-	// appended since. Fall back to a search only when the prefix was trimmed.
-	foundIndex := -1
-	if index.lastProcessedMessage != nil {
-		if expected := processedMessageCount - 1; expected >= 0 && expected < len(messages) &&
-			messageContentEqual(messages[expected], index.lastProcessedMessage) {
-			foundIndex = expected
-		} else {
-			for i, message := range slices.Backward(messages) {
-				if messageContentEqual(message, index.lastProcessedMessage) {
-					foundIndex = i
-					break
-				}
+
+	// A partially trimmed history may still contain the previous boundary.
+	if index.lastProcessedMessage != nil && len(messages) > 0 {
+		expected := index.includedRawMessageCount() - 1
+		if expected >= 0 && expected < len(messages) && messageContentEqual(messages[expected], index.lastProcessedMessage) {
+			index.appendFromMessages(messages, expected+1)
+			return
+		}
+		for i := len(messages) - 1; i > expected; i-- {
+			if messageContentEqual(messages[i], index.lastProcessedMessage) {
+				index.appendFromMessages(messages, i+1)
+				return
 			}
 		}
 	}
-	if foundIndex < 0 || foundIndex+1 < processedMessageCount {
-		index.Groups = nil
-		index.currentTurn = 0
-		index.lastProcessedMessage = nil
-		index.appendFromMessages(messages, 0)
-		return
+	index.Groups = nil
+	index.currentTurn = 0
+	index.lastProcessedMessage = nil
+	index.appendFromMessages(messages, 0)
+}
+
+// matchingPrefixLength returns the number of messages in the selected groups
+// if they match the start of messages in order, or zero on a mismatch.
+func (index *MessageIndex) matchingPrefixLength(messages []*message.Message, include func(*MessageGroup) bool) int {
+	n := 0
+	for _, group := range index.Groups {
+		if !include(group) {
+			continue
+		}
+		end := n + len(group.Messages)
+		if end > len(messages) || !slices.EqualFunc(group.Messages, messages[n:end], sameIndexedMessage) {
+			return 0
+		}
+		n = end
 	}
-	index.appendFromMessages(messages, foundIndex+1)
+	return n
+}
+
+// A summary and an ordinary reply with identical text occupy different groups.
+func sameIndexedMessage(a, b *message.Message) bool {
+	return a == b || (messageContentEqual(a, b) && isSummaryMessage(a) == isSummaryMessage(b))
 }
 
 func (index *MessageIndex) appendFromMessages(messages []*message.Message, startIndex int) {
@@ -160,7 +175,7 @@ func (index *MessageIndex) appendFromMessages(messages []*message.Message, start
 			i++
 		}
 	}
-	if len(messages) > 0 {
+	if startIndex < len(messages) {
 		index.lastProcessedMessage = messages[len(messages)-1]
 	}
 }
