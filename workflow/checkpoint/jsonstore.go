@@ -3,7 +3,7 @@
 package checkpoint
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,6 +41,8 @@ type FileSystemJSONStore struct {
 //
 // An error is returned if rootDir cannot be created or resolved, if the store is
 // already in use by another process, or if the existing index is corrupted.
+// A torn or unterminated final record, as left behind by a crash between
+// appends, is repaired on load instead.
 func NewFileSystemJSONStore(rootDir string) (*FileSystemJSONStore, error) {
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return nil, fmt.Errorf("jsonstore: create root dir: %w", err)
@@ -179,34 +181,86 @@ func (s *FileSystemJSONStore) loadIndex() error {
 	if _, err := s.indexFile.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("jsonstore: load index: %w", err)
 	}
+	data, err := io.ReadAll(s.indexFile)
+	if err != nil {
+		return fmt.Errorf("jsonstore: load index: %w", err)
+	}
 
-	scanner := bufio.NewScanner(s.indexFile)
-	scanner.Buffer(nil, 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	// The index is an append-only JSONL file with one synced append per entry.
+	// A crash mid-append can leave a torn final record, and a record whose
+	// terminating newline was lost would fuse with the next append. Both are
+	// repaired here so the store stays usable; a malformed record in the
+	// middle of the file is still reported as corruption.
+	var repairOffset int
+	var repairMode string
+	for start := 0; start < len(data); {
+		end := bytes.IndexByte(data[start:], '\n')
+		if end < 0 {
+			// The final record has no terminating newline. Accept it when it
+			// still forms a valid entry and terminate it; otherwise it is torn
+			// and is dropped so subsequent appends remain parseable.
+			line := data[start:]
+			var entry indexEntry
+			if err := json.Unmarshal(line, &entry); err != nil || validateCheckpointInfo(entry.info()) != nil {
+				repairOffset, repairMode = start, "truncate"
+			} else {
+				if err := s.addIndexEntry(entry); err != nil {
+					return err
+				}
+				repairOffset, repairMode = start+len(line), "terminate"
+			}
+			break
+		}
+		line := data[start : start+end]
+		start += end + 1
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
 		var entry indexEntry
 		if err := json.Unmarshal(line, &entry); err != nil {
 			return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
 		}
-		info := entry.info()
-		if err := validateCheckpointInfo(info); err != nil {
-			return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
+		if err := s.addIndexEntry(entry); err != nil {
+			return err
 		}
-		if entry.FileName == "" {
-			entry.FileName = checkpointFileName(info.SessionID, info)
-		}
-		if _, exists := s.checkpointIndex[info]; exists {
-			continue
-		}
-		s.index = append(s.index, entry)
-		s.checkpointIndex[info] = struct{}{}
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("jsonstore: load index: %w", err)
+
+	switch repairMode {
+	case "truncate":
+		if err := s.indexFile.Truncate(int64(repairOffset)); err != nil {
+			return fmt.Errorf("jsonstore: repair torn index record: %w", err)
+		}
+	case "terminate":
+		if _, err := s.indexFile.WriteAt([]byte{'\n'}, int64(repairOffset)); err != nil {
+			return fmt.Errorf("jsonstore: repair unterminated index record: %w", err)
+		}
+	}
+	if repairMode != "" {
+		if err := s.indexFile.Sync(); err != nil {
+			return fmt.Errorf("jsonstore: sync repaired index: %w", err)
+		}
 	}
 	if _, err := s.indexFile.Seek(0, io.SeekEnd); err != nil {
 		return fmt.Errorf("jsonstore: seek index: %w", err)
 	}
+	return nil
+}
+
+// addIndexEntry validates a decoded index entry and records it, ignoring
+// duplicates. It is only called while loading the index under the store lock.
+func (s *FileSystemJSONStore) addIndexEntry(entry indexEntry) error {
+	info := entry.info()
+	if err := validateCheckpointInfo(info); err != nil {
+		return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
+	}
+	if entry.FileName == "" {
+		entry.FileName = checkpointFileName(info.SessionID, info)
+	}
+	if _, exists := s.checkpointIndex[info]; exists {
+		return nil
+	}
+	s.index = append(s.index, entry)
+	s.checkpointIndex[info] = struct{}{}
 	return nil
 }
 
