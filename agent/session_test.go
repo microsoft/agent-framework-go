@@ -11,6 +11,7 @@ import (
 
 	"github.com/microsoft/agent-framework-go/agent"
 	"github.com/microsoft/agent-framework-go/internal/agenttest"
+	"github.com/microsoft/agent-framework-go/internal/sessionstate"
 )
 
 type person struct {
@@ -632,6 +633,33 @@ func TestSessionState_Get_TypeMismatchReturnsError(t *testing.T) {
 	}
 	if s != "" {
 		t.Fatalf("mismatched destination = %q, want unchanged empty string", s)
+	}
+}
+
+func TestSessionGetStrictDestination(t *testing.T) {
+	var session agent.Session
+	if err := json.Unmarshal([]byte(`{"State":{"restored":"hello","malformed":42}}`), &session); err != nil {
+		t.Fatal(err)
+	}
+	session.Set("cached", 42)
+	var value string
+	if ok, err := session.Get("missing", sessionstate.StrictDestination{Value: &value}); ok || err != nil {
+		t.Fatalf("missing: got (%v, %v), want (false, nil)", ok, err)
+	}
+	for _, key := range []string{"cached", "malformed"} {
+		if ok, err := session.Get(key, sessionstate.StrictDestination{Value: &value}); ok || err == nil {
+			t.Errorf("%s: got (%v, %v), want a type error", key, ok, err)
+		}
+		if ok, err := session.Get(key, &value); ok || err != nil {
+			t.Errorf("%s: Get = (%v, %v), want (false, nil)", key, ok, err)
+		}
+		var number int
+		if ok, err := session.Get(key, sessionstate.StrictDestination{Value: &number}); !ok || err != nil || number != 42 {
+			t.Errorf("%s: reading as int = (%d, %v, %v), want (42, true, nil)", key, number, ok, err)
+		}
+	}
+	if ok, err := session.Get("restored", sessionstate.StrictDestination{Value: &value}); !ok || err != nil || value != "hello" {
+		t.Errorf("restored: got (%q, %v, %v), want (hello, true, nil)", value, ok, err)
 	}
 }
 

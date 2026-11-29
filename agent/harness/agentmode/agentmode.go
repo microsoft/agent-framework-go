@@ -18,6 +18,7 @@ import (
 	"weak"
 
 	"github.com/microsoft/agent-framework-go/agent"
+	"github.com/microsoft/agent-framework-go/internal/sessionstate"
 	"github.com/microsoft/agent-framework-go/internal/telemetry"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/tool"
@@ -232,16 +233,17 @@ func (p *Provider) sessionLock(session *agent.Session) *sync.Mutex {
 	return actual.(*sync.Mutex)
 }
 
-func (p *Provider) loadSessionState(session *agent.Session) *state {
-	if session == nil {
-		return &state{CurrentMode: p.defaultMode}
-	}
+func (p *Provider) loadSessionState(session *agent.Session) (*state, error) {
 	var s state
-	if found, _ := session.Get(stateKey, &s); found {
-		p.ensureConfiguredMode(session, &s)
-		return &s
+	found, err := session.Get(stateKey, sessionstate.StrictDestination{Value: &s})
+	if err != nil {
+		return nil, fmt.Errorf("agentmode: read %s: %w", stateKey, err)
 	}
-	return &state{CurrentMode: p.defaultMode}
+	if !found {
+		return &state{CurrentMode: p.defaultMode}, nil
+	}
+	p.ensureConfiguredMode(session, &s)
+	return &s, nil
 }
 
 // ensureConfiguredMode resets a restored mode that is no longer configured to
@@ -279,7 +281,7 @@ func (p *Provider) Invoked(ctx context.Context, invoked agent.InvokedContext) er
 	return p.provider.Invoked(ctx, invoked)
 }
 
-func (p *Provider) loadState(opts []agent.Option) *state {
+func (p *Provider) loadState(opts []agent.Option) (*state, error) {
 	session, _ := agent.GetOption(opts, agent.WithSession)
 	return p.loadSessionState(session)
 }
@@ -297,7 +299,11 @@ func (p *Provider) provide(ctx context.Context, invoking agent.InvokingContext) 
 
 	mu := p.getSessionLock(opts)
 	mu.Lock()
-	st := p.loadState(opts)
+	st, err := p.loadState(opts)
+	if err != nil {
+		mu.Unlock()
+		return nil, nil, err
+	}
 	// Persist the initial state so SetMode can read it.
 	p.saveState(opts, st)
 
@@ -379,7 +385,10 @@ func (p *Provider) createTools(opts []agent.Option) []tool.FuncTool {
 				mu := p.getSessionLock(opts)
 				mu.Lock()
 				defer mu.Unlock()
-				st := p.loadState(opts)
+				st, err := p.loadState(opts)
+				if err != nil {
+					return "", err
+				}
 				st.PreviousMode = ""
 				st.CurrentMode = input.Mode
 				p.saveState(opts, st)
@@ -399,7 +408,10 @@ func (p *Provider) createTools(opts []agent.Option) []tool.FuncTool {
 				mu := p.getSessionLock(opts)
 				mu.Lock()
 				defer mu.Unlock()
-				st := p.loadState(opts)
+				st, err := p.loadState(opts)
+				if err != nil {
+					return "", err
+				}
 				return st.CurrentMode, nil
 			},
 		)
@@ -411,16 +423,22 @@ func (p *Provider) createTools(opts []agent.Option) []tool.FuncTool {
 
 // Mode returns the current operating mode from session state.
 // If no state has been persisted yet, it returns the configured default mode.
+// If the stored state cannot be read, it returns an empty string.
 func (p *Provider) Mode(session *agent.Session) string {
 	mu := p.sessionLock(session)
 	mu.Lock()
 	defer mu.Unlock()
-	return p.loadSessionState(session).CurrentMode
+	s, err := p.loadSessionState(session)
+	if err != nil {
+		return ""
+	}
+	return s.CurrentMode
 }
 
 // SetMode sets the operating mode in session state. It returns an error if the
-// mode is invalid or no session is available. Set disableNotification to true
-// to suppress the next mode-change notification and clear any pending one.
+// mode is invalid, no session is available, or its mode state cannot be read.
+// Set disableNotification to true to suppress the next mode-change notification
+// and clear any pending one.
 func (p *Provider) SetMode(session *agent.Session, mode string, disableNotification bool) error {
 	if _, ok := p.validModes[mode]; !ok {
 		return fmt.Errorf("agentmode: invalid mode %q", mode)
@@ -431,7 +449,10 @@ func (p *Provider) SetMode(session *agent.Session, mode string, disableNotificat
 	if session == nil {
 		return fmt.Errorf("agentmode: no session available")
 	}
-	s := p.loadSessionState(session)
+	s, err := p.loadSessionState(session)
+	if err != nil {
+		return err
+	}
 	if disableNotification {
 		s.PreviousMode = ""
 	}
