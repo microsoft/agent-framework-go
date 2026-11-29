@@ -749,3 +749,37 @@ func TestFileSystemJSONStore_RejectsCorruptedMiddleRecord(t *testing.T) {
 		t.Fatalf("error = %v, want an index corrupted error", err)
 	}
 }
+
+// TestFileSystemJSONStore_LoadsLargeIndex ensures a store whose index exceeds
+// the 1 MiB buffer the previous loader's scanner was limited to still opens.
+func TestFileSystemJSONStore_LoadsLargeIndex(t *testing.T) {
+	const sessionID = "session-large"
+	const entries = 20000
+
+	dir := t.TempDir()
+	var index strings.Builder
+	for i := 0; i < entries; i++ {
+		fmt.Fprintf(&index, `{"checkpointInfo":{"sessionId":%q,"checkpointId":"cp-%06d"}}`+"\n", sessionID, i)
+	}
+	if index.Len() <= 1<<20 {
+		t.Fatalf("index is only %d bytes; it must exceed the old 1 MiB buffer", index.Len())
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.jsonl"), []byte(index.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newFileSystemJSONStore(t, dir)
+	got, err := store.RetrieveIndex(context.Background(), sessionID, nil)
+	if err != nil {
+		t.Fatalf("retrieve index: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != entries {
+		t.Fatalf("index entries = %d, want %d", len(got), entries)
+	}
+	if got[0].CheckpointID != "cp-000000" || got[entries-1].CheckpointID != "cp-019999" {
+		t.Fatalf("index order changed: first %q, last %q", got[0].CheckpointID, got[entries-1].CheckpointID)
+	}
+}

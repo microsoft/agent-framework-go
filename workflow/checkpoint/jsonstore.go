@@ -3,9 +3,11 @@
 package checkpoint
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -181,69 +183,68 @@ func (s *FileSystemJSONStore) loadIndex() error {
 	if _, err := s.indexFile.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("jsonstore: load index: %w", err)
 	}
-	data, err := io.ReadAll(s.indexFile)
-	if err != nil {
-		return fmt.Errorf("jsonstore: load index: %w", err)
-	}
 
 	// The index is an append-only JSONL file with one synced append per entry.
 	// A crash mid-append can leave a torn final record, and a record whose
 	// terminating newline was lost would fuse with the next append. Both are
 	// repaired here so the store stays usable; a malformed record in the
 	// middle of the file is still reported as corruption.
-	var repairOffset int
-	var repairMode string
-	for start := 0; start < len(data); {
-		end := bytes.IndexByte(data[start:], '\n')
-		if end < 0 {
+	//
+	// Records are read one at a time rather than reading the whole file into a
+	// buffer: the decoded index and its deduplication map already scale with
+	// the file, and buffering it as well would double the memory a large store
+	// needs just to reopen.
+	reader := bufio.NewReader(s.indexFile)
+	var offset int64
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		switch {
+		case readErr == nil:
+			if err := s.decodeIndexLine(line); err != nil {
+				return err
+			}
+			offset += int64(len(line))
+		case errors.Is(readErr, io.EOF) && len(line) > 0:
 			// The final record has no terminating newline. Accept it when it
 			// still forms a valid entry and terminate it; otherwise it is torn
 			// and is dropped so subsequent appends remain parseable.
-			line := data[start:]
-			var entry indexEntry
-			if err := json.Unmarshal(line, &entry); err != nil || validateCheckpointInfo(entry.info()) != nil {
-				repairOffset, repairMode = start, "truncate"
-			} else {
-				if err := s.addIndexEntry(entry); err != nil {
-					return err
+			if len(bytes.TrimSpace(line)) > 0 && s.decodeIndexLine(line) == nil {
+				if _, werr := s.indexFile.WriteAt([]byte{'\n'}, offset+int64(len(line))); werr != nil {
+					return fmt.Errorf("jsonstore: repair unterminated index record: %w", werr)
 				}
-				repairOffset, repairMode = start+len(line), "terminate"
+			} else if terr := s.indexFile.Truncate(offset); terr != nil {
+				return fmt.Errorf("jsonstore: repair torn index record: %w", terr)
 			}
-			break
-		}
-		line := data[start : start+end]
-		start += end + 1
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var entry indexEntry
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
-		}
-		if err := s.addIndexEntry(entry); err != nil {
-			return err
+			if err := s.indexFile.Sync(); err != nil {
+				return fmt.Errorf("jsonstore: sync repaired index: %w", err)
+			}
+			if _, err := s.indexFile.Seek(0, io.SeekEnd); err != nil {
+				return fmt.Errorf("jsonstore: seek index: %w", err)
+			}
+			return nil
+		case errors.Is(readErr, io.EOF):
+			// Clean end of file at a record boundary: nothing to repair.
+			if _, err := s.indexFile.Seek(0, io.SeekEnd); err != nil {
+				return fmt.Errorf("jsonstore: seek index: %w", err)
+			}
+			return nil
+		default:
+			return fmt.Errorf("jsonstore: load index: %w", readErr)
 		}
 	}
+}
 
-	switch repairMode {
-	case "truncate":
-		if err := s.indexFile.Truncate(int64(repairOffset)); err != nil {
-			return fmt.Errorf("jsonstore: repair torn index record: %w", err)
-		}
-	case "terminate":
-		if _, err := s.indexFile.WriteAt([]byte{'\n'}, int64(repairOffset)); err != nil {
-			return fmt.Errorf("jsonstore: repair unterminated index record: %w", err)
-		}
+// decodeIndexLine decodes and records one JSONL index record. Blank lines are
+// ignored; any other undecodable line is reported as index corruption.
+func (s *FileSystemJSONStore) decodeIndexLine(line []byte) error {
+	if len(bytes.TrimSpace(line)) == 0 {
+		return nil
 	}
-	if repairMode != "" {
-		if err := s.indexFile.Sync(); err != nil {
-			return fmt.Errorf("jsonstore: sync repaired index: %w", err)
-		}
+	var entry indexEntry
+	if err := json.Unmarshal(line, &entry); err != nil {
+		return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
 	}
-	if _, err := s.indexFile.Seek(0, io.SeekEnd); err != nil {
-		return fmt.Errorf("jsonstore: seek index: %w", err)
-	}
-	return nil
+	return s.addIndexEntry(entry)
 }
 
 // addIndexEntry validates a decoded index entry and records it, ignoring
