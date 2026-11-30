@@ -69,7 +69,7 @@ func main() {
 		return
 	}
 
-	demo.Assistantf("Reconnecting to task %s...", continuationToken)
+	demo.Assistant("Reconnecting to the task stream...")
 	options := []agent.Option{
 		agent.WithSession(session),
 		agent.WithContinuationToken(continuationToken),

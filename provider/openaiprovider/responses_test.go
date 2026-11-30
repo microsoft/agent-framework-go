@@ -8226,6 +8226,10 @@ data: {"type":"response.` + tc.status + `","sequence_number":3,"response":{"id":
 `)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if request.resume {
+						if r.Method == http.MethodPost {
+							writePendingResponse(w, "resp_metadata", 1)
+							return
+						}
 						if r.Method != http.MethodGet || r.URL.Path != "/responses/resp_metadata" || r.URL.Query().Get("starting_after") != "1" {
 							t.Errorf("unexpected resumption request: %s %s", r.Method, r.URL)
 						}
@@ -8252,7 +8256,7 @@ data: {"type":"response.` + tc.status + `","sequence_number":3,"response":{"id":
 				opts := []agent.Option{agent.Stream(true), agent.AllowBackgroundResponses(true), agent.WithSession(session)}
 				messages := []*message.Message{message.NewText("hello")}
 				if request.resume {
-					opts = append(opts, agent.WithContinuationToken(agenttest.NewContinuationToken(t, `{"response_id":"resp_metadata","sequence_number":1}`)))
+					opts = append(opts, agent.WithContinuationToken(startResponseContinuation(t, a, session, true)))
 					messages = nil
 				}
 				var response agent.Response

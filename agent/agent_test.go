@@ -3494,13 +3494,15 @@ func TestAgent_Run_ContextProviders_SkipWithContinuationToken(t *testing.T) {
 		}
 	}
 
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{
 		ID: "test-agent", Name: "test-agent",
 		ContextProviders: []agent.ContextProvider{historyProvider},
 	})
 
-	token := agenttest.NewContinuationToken(t, "ct-1")
-	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken(token)).Collect()
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, nil, &agent.ResponseUpdate{ContinuationToken: "ct-1"})
+	provideCalled = false
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -4618,10 +4620,12 @@ func TestAgent_Run_HistoryProvider_SkipsWithContinuationToken(t *testing.T) {
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: "ok"}}}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{ID: "test-agent", Name: "test-agent", HistoryProvider: historyProvider})
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{ID: "test-agent", Name: "test-agent", HistoryProvider: historyProvider})
 
-	token := agenttest.NewContinuationToken(t, "ct-1")
-	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken(token)).Collect()
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, nil, &agent.ResponseUpdate{ContinuationToken: "ct-1"})
+	provideCalled = false
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
