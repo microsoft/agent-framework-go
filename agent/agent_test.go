@@ -481,14 +481,6 @@ func messageStrings(messages []*message.Message) []string {
 	return strings
 }
 
-func updateStrings(updates []*agent.ResponseUpdate) []string {
-	strings := make([]string, 0, len(updates))
-	for _, update := range updates {
-		strings = append(strings, update.String())
-	}
-	return strings
-}
-
 func newGenericTestAgent(runFn func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error], middlewares []agent.Middleware, runOptions ...agent.Option) *agent.Agent {
 	return agent.New(agent.ProviderConfig{
 		Run: runFn,
@@ -3531,8 +3523,14 @@ func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *te
 		if len(messages) != 0 {
 			t.Fatalf("resume messages = %v, want none", messageStrings(messages))
 		}
-		if token, _ := agent.GetOption(options, agent.WithContinuationToken); token != "inner-1" {
-			t.Fatalf("resume continuation token = %q, want inner-1", token)
+		token, _ := agent.GetOption(options, agent.WithContinuationToken)
+		if runCalls == 3 && token == "inner-4" {
+			return func(yield func(*agent.ResponseUpdate, error) bool) {
+				yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.NewText(".").Contents}, nil)
+			}
+		}
+		if runCalls != 2 || token != "inner-1" {
+			t.Fatal("provider did not receive the cursor for the requested checkpoint")
 		}
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			if !yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: " upon"}}, ContinuationToken: "inner-2"}, nil) {
@@ -3552,43 +3550,47 @@ func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *te
 		if err != nil {
 			t.Fatalf("unexpected initial error: %v", err)
 		}
+		if got := update.String(); got != "Once" {
+			t.Fatalf("first delta = %q, want Once", got)
+		}
 		firstToken = update.ContinuationToken
 		break
 	}
-	first := agenttest.DecodeContinuationToken(t, firstToken)
-	if first.Type != agenttest.ContinuationTokenType || first.InnerToken != "inner-1" {
-		t.Fatalf("first token = %#v, want wrapped inner-1", first)
-	}
-	if got := messageStrings(first.InputMessages); !slices.Equal(got, []string{"Tell me a story"}) {
-		t.Fatalf("first token input messages = %v, want [Tell me a story]", got)
-	}
-	if len(first.ResponseUpdates) != 1 || first.ResponseUpdates[0].String() != "Once" {
-		t.Fatalf("first token updates = %v, want [Once]", updateStrings(first.ResponseUpdates))
+	if firstToken == "" {
+		t.Fatal("expected a continuation on the first update")
 	}
 
-	var tokens []agenttest.ContinuationToken
+	var lastToken string
+	var deltas []string
 	for update, err := range a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(firstToken), agent.Stream(true)) {
 		if err != nil {
 			t.Fatalf("unexpected resume error: %v", err)
 		}
-		token := agenttest.DecodeContinuationToken(t, update.ContinuationToken)
-		if token.Type != agenttest.ContinuationTokenType {
-			t.Fatalf("resume token type = %q, want %q", token.Type, agenttest.ContinuationTokenType)
+		if update.ContinuationToken == "" {
+			t.Fatal("expected a continuation on the resumed update")
 		}
-		tokens = append(tokens, token)
+		deltas = append(deltas, update.String())
+		if len(deltas) == 3 {
+			lastToken = update.ContinuationToken
+			break
+		}
 	}
-	if len(tokens) != 3 {
-		t.Fatalf("resume token count = %d, want 3", len(tokens))
+	if want := []string{" upon", " a", " time"}; !slices.Equal(deltas, want) {
+		t.Fatalf("first resume delivered %q, want %q", deltas, want)
 	}
-	last := tokens[len(tokens)-1]
-	if last.InnerToken != "inner-4" {
-		t.Fatalf("last inner token = %q, want inner-4", last.InnerToken)
+	response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(lastToken), agent.Stream(true)).Collect()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := messageStrings(last.InputMessages); !slices.Equal(got, []string{"Tell me a story"}) {
-		t.Fatalf("last token input messages = %v, want [Tell me a story]", got)
+	if got := response.String(); got != "." {
+		t.Fatalf("second resume delivered %q, want only the new delta %q", got, ".")
 	}
-	if got := updateStrings(last.ResponseUpdates); !slices.Equal(got, []string{"Once", " upon", " a", " time"}) {
-		t.Fatalf("last token updates = %v, want [Once  upon  a  time]", got)
+	history, err := session.InMemoryHistory("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := messageStrings(history), []string{"Tell me a story", "Once upon a time."}; !slices.Equal(got, want) {
+		t.Fatalf("history after two resumptions = %q, want %q", got, want)
 	}
 }
 
