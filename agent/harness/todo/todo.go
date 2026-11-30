@@ -255,7 +255,7 @@ func (p *Provider) createTools(session *agent.Session) []tool.FuncTool {
 			mu.Lock()
 			defer mu.Unlock()
 			st := p.loadState(session)
-			var created []Item
+			created := make([]Item, 0, len(input))
 			for _, in := range input {
 				item := Item{
 					ID:    st.NextID,
