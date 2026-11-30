@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -6504,22 +6505,30 @@ func TestResponsesToolCallResult_MultipleContentObjects_SerializesCorrectly(t *t
 	}
 }
 
-// newTestResponsesServerGET creates a test server for GET requests (polling)
-func newTestResponsesServerGET(t *testing.T, responseID string, output string) *httptest.Server {
+// A resume fixture first obtains its token from the same Responses agent. The
+// stream stops at the supplied sequence number rather than completing the run.
+func startResponseContinuation(t *testing.T, a *agent.Agent, session *agent.Session, stream bool) string {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// For polling, expect GET request to /v1/responses/{response_id}
-		if r.Method != http.MethodGet {
-			t.Errorf("expected GET method, got %s", r.Method)
+	for update, err := range a.RunText(t.Context(), "start", agent.WithSession(session), agent.Stream(stream), agent.AllowBackgroundResponses(true)) {
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(r.URL.Path, responseID) {
-			t.Errorf("expected path to contain %s, got %s", responseID, r.URL.Path)
+		if update.ContinuationToken != "" {
+			return update.ContinuationToken
 		}
+	}
+	t.Fatal("expected a continuation")
+	return ""
+}
+
+func writePendingResponse(w http.ResponseWriter, id string, seq int) {
+	if seq == 0 {
 		w.Header().Set("Content-Type", "application/json")
-		if _, err := io.WriteString(w, output); err != nil {
-			t.Fatalf("failed writing response: %v", err)
-		}
-	}))
+		_, _ = fmt.Fprintf(w, `{"id":%q,"object":"response","status":"queued","background":true,"output":[]}`, id)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = fmt.Fprintf(w, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":%d,\"response\":{\"id\":%q,\"object\":\"response\",\"status\":\"in_progress\",\"background\":true}}\n\n", seq, id)
 }
 
 func TestResponsesConversationId_AsResponseId_NonStreaming(t *testing.T) {
@@ -7499,26 +7508,27 @@ func testResponsesBackgroundPolling(t *testing.T, status string) {
             }
             `
 
-	server := newTestResponsesServerGET(t, "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8", output)
+	const responseID = "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			writePendingResponse(w, responseID, 0)
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/responses/"+responseID {
+			t.Errorf("unexpected poll: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, output)
+	}))
 	defer server.Close()
 
 	a := newTestResponsesClient(server, "gpt-4o-mini")
-	// Create session with ConversationID to simulate a previous call (polling scenario)
-	session, err := a.CreateSession(t.Context(), agent.WithServiceID("resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Create continuation token
-	ct := continuationToken{
-		ResponseID:     "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8",
-		SequenceNumber: 0,
-	}
-	ctJSON, _ := json.Marshal(ct)
+	session := &agent.Session{}
+	token := startResponseContinuation(t, a, session, false)
 
 	resp, err := a.Run(
 		t.Context(), nil,
-		agent.WithContinuationToken(agenttest.NewContinuationToken(t, string(ctJSON))),
+		agent.WithContinuationToken(token),
 		agent.AllowBackgroundResponses(true),
 		agent.WithSession(session),
 	).Collect()
@@ -7714,6 +7724,10 @@ data: {"type":"response.completed","sequence_number":17,"response":{"truncation"
 
 	// Create server that expects GET request to resume stream
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			writePendingResponse(w, "resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b", 9)
+			return
+		}
 		if r.Method != http.MethodGet {
 			t.Errorf("expected GET request, got %s", r.Method)
 		}
@@ -7732,12 +7746,14 @@ data: {"type":"response.completed","sequence_number":17,"response":{"truncation"
 
 	a := newTestResponsesClient(server, "gpt-4o-2024-08-06")
 
-	// Emulating resumption of the stream after receiving the first 9 updates that provided the text "Hello! How can I"
-	token := agenttest.NewContinuationToken(t, `{"response_id":"resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b","sequence_number":9}`)
-
-	// Create session with ConversationID to allow continuation
-	session, err := a.CreateSession(t.Context(), agent.WithServiceID("resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b"))
+	session := &agent.Session{}
+	token := startResponseContinuation(t, a, session, true)
+	data, err := json.Marshal(session)
 	if err != nil {
+		t.Fatal(err)
+	}
+	session = &agent.Session{}
+	if err := json.Unmarshal(data, session); err != nil {
 		t.Fatal(err)
 	}
 

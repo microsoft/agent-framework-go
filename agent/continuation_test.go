@@ -3,7 +3,9 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"iter"
 	"testing"
 
 	"github.com/microsoft/agent-framework-go/message"
@@ -61,22 +63,45 @@ func TestContinuationToken_EncodedRoundtrip(t *testing.T) {
 	assertContinuationPortState(t, state, inputs, updates)
 }
 
+const testProviderCursor = "\x01\x02\x03\x04\x05"
+
+func issueTestContinuation(t *testing.T, input *message.Message) (*Agent, *Session, *ResponseUpdate) {
+	t.Helper()
+	a := New(ProviderConfig{Run: func(_ context.Context, _ []*message.Message, opts ...Option) iter.Seq2[*ResponseUpdate, error] {
+		return func(yield func(*ResponseUpdate, error) bool) {
+			if cursor, ok := GetOption(opts, WithContinuationToken); ok {
+				if cursor != testProviderCursor {
+					t.Fatal("provider did not receive its issued cursor")
+				}
+				yield(&ResponseUpdate{Role: message.RoleAssistant, Contents: message.NewText(" done").Contents}, nil)
+				return
+			}
+			yield(&ResponseUpdate{Role: message.RoleAssistant, Contents: message.NewText("partial").Contents, ContinuationToken: testProviderCursor}, nil)
+		}
+	}}, Config{})
+	s := &Session{}
+	for update, err := range a.RunMessage(t.Context(), input, WithSession(s), Stream(true)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, s, update
+	}
+	t.Fatal("expected a pending update")
+	return nil, nil, nil
+}
+
 func TestContinuationToken_JSONRoundtrip(t *testing.T) {
-	token, inputs, updates := continuationPortFixture(t)
-	data, err := json.Marshal(token)
+	a, s, pending := issueTestContinuation(t, message.NewText("input"))
+	data, err := json.Marshal(pending)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored string
+	var restored ResponseUpdate
 	if err := json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
 	}
-	state, err := parseContinuationToken(restored)
-	if err != nil {
-		t.Fatal(err)
+	response, err := a.Run(t.Context(), nil, WithSession(s), WithContinuationToken(restored.ContinuationToken), Stream(true)).Collect()
+	if err != nil || response.String() != " done" {
+		t.Fatalf("resume from JSON update: response=%q, err=%v", response, err)
 	}
-	if restored != token {
-		t.Fatalf("restored token = %q, want %q", restored, token)
-	}
-	assertContinuationPortState(t, state, inputs, updates)
 }

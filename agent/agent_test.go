@@ -31,6 +31,37 @@ type stubTool struct {
 	name string
 }
 
+// pausableRun issues the test's initial provider update on demand. Resume
+// fixtures go through the same Agent.Run and session as the request under test.
+type pauseUpdate struct{ *agent.ResponseUpdate }
+
+func (u pauseUpdate) MAFValue() any { return u.ResponseUpdate }
+
+func pauseWith(u *agent.ResponseUpdate) agent.Option { return pauseUpdate{u} }
+
+func pausableRun(run agent.RunFunc) agent.RunFunc {
+	return func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		if u, ok := agent.GetOption(options, pauseWith); ok {
+			return func(yield func(*agent.ResponseUpdate, error) bool) { yield(u, nil) }
+		}
+		return run(ctx, messages, options...)
+	}
+}
+
+func pauseRun(t *testing.T, a *agent.Agent, session *agent.Session, inputs []*message.Message, u *agent.ResponseUpdate) string {
+	t.Helper()
+	for update, err := range a.Run(t.Context(), inputs, agent.WithSession(session), agent.Stream(true), agent.AllowBackgroundResponses(true), pauseWith(u)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if update.ContinuationToken != "" {
+			return update.ContinuationToken
+		}
+	}
+	t.Fatal("expected a continuation")
+	return ""
+}
+
 func TestAgentMetadata_Constructor_WithProviderName_SetsProperty(t *testing.T) {
 	var runner agenttest.Runner
 	a := agent.New(agent.ProviderConfig{
@@ -2300,7 +2331,7 @@ func TestAgent_PerServiceCallHistory_BackgroundPauseAndFailure(t *testing.T) {
 					return notificationErr
 				}}
 				closed := false
-				a := agent.New(agent.ProviderConfig{Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				a := agent.New(agent.ProviderConfig{Run: pausableRun(func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
 						defer func() { closed = true }()
 						if !yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "partial"}}}, nil) {
@@ -2308,7 +2339,7 @@ func TestAgent_PerServiceCallHistory_BackgroundPauseAndFailure(t *testing.T) {
 						}
 						yield(nil, serviceErr)
 					}
-				}}, agent.Config{
+				})}, agent.Config{
 					RequirePerServiceCallHistoryPersistence: true,
 					ContextProviders:                        []agent.ContextProvider{observer},
 				})
@@ -2316,7 +2347,7 @@ func TestAgent_PerServiceCallHistory_BackgroundPauseAndFailure(t *testing.T) {
 				opts := []agent.Option{agent.WithSession(session), agent.Stream(tc.stream)}
 				messages := []*message.Message{message.NewText("start")}
 				if continuation {
-					opts = append(opts, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "response-1")))
+					opts = append(opts, agent.WithContinuationToken(pauseRun(t, a, session, nil, &agent.ResponseUpdate{ContinuationToken: "response-1"})))
 					messages = nil
 				} else {
 					opts = append(opts, agent.AllowBackgroundResponses(true))
@@ -3600,21 +3631,18 @@ func TestAgent_Run_ContinuationToken_PersistsSavedResponseUpdates(t *testing.T) 
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: " time"}}}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{
 		ID:               "test-agent",
 		Name:             "test-agent",
 		HistoryProvider:  historyProvider,
 		ContextProviders: []agent.ContextProvider{contextProvider},
 	})
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type:       agenttest.ContinuationTokenType,
-		InnerToken: "inner",
-		ResponseUpdates: []*agent.ResponseUpdate{
-			{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: "once"}}},
-		},
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, nil, &agent.ResponseUpdate{
+		Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "once"}}, ContinuationToken: "inner",
 	})
 
-	_, err := a.Run(t.Context(), nil, agent.WithSession(agenttest.CreateSession()), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -3661,19 +3689,16 @@ func TestAgent_Run_ContinuationToken_PersistsSavedInputMessages(t *testing.T) {
 		}
 		return func(yield func(*agent.ResponseUpdate, error) bool) {}
 	}
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{
 		ID:               "test-agent",
 		Name:             "test-agent",
 		HistoryProvider:  historyProvider,
 		ContextProviders: []agent.ContextProvider{contextProvider},
 	})
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type:          agenttest.ContinuationTokenType,
-		InnerToken:    "inner",
-		InputMessages: []*message.Message{message.NewText("Tell me a story")},
-	})
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, []*message.Message{message.NewText("Tell me a story")}, &agent.ResponseUpdate{ContinuationToken: "inner"})
 
-	_, err := a.Run(t.Context(), nil, agent.WithSession(agenttest.CreateSession()), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -4265,9 +4290,16 @@ func TestAgent_Run_BufferingPreservesMessageProperties(t *testing.T) {
 					}
 					wantResponseProperties := map[string]any{"response-only": "response-value", "shared": "response"}
 					var calls int
-					provider := agent.ProviderConfig{Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+					provider := agent.ProviderConfig{Run: func(_ context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 						return func(yield func(*agent.ResponseUpdate, error) bool) {
 							calls++
+							if calls == 2 {
+								if cursor, _ := agent.GetOption(opts, agent.WithContinuationToken); cursor != "inner-token" {
+									t.Error("buffering lost the provider cursor")
+								}
+								yield(&agent.ResponseUpdate{ConversationID: new("conversation-1")}, nil)
+								return
+							}
 							for i, props := range properties {
 								update := &agent.ResponseUpdate{
 									ResponseID: "response-1", ConversationID: new("conversation-1"),
@@ -4300,7 +4332,8 @@ func TestAgent_Run_BufferingPreservesMessageProperties(t *testing.T) {
 						config.MessageInjector = &agent.MessageInjector{}
 					}
 					a := agent.New(provider, config)
-					response, err := a.RunText(t.Context(), "start", agent.WithSession(&agent.Session{}), agent.Stream(stream), agent.AllowBackgroundResponses(true)).Collect()
+					session := &agent.Session{}
+					response, err := a.RunText(t.Context(), "start", agent.WithSession(session), agent.Stream(stream), agent.AllowBackgroundResponses(true)).Collect()
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -4321,8 +4354,8 @@ func TestAgent_Run_BufferingPreservesMessageProperties(t *testing.T) {
 					if response.ID != "response-1" || response.ConversationID == nil || *response.ConversationID != "conversation-1" || response.FinishReason != "stop" {
 						t.Errorf("buffering lost response metadata: %+v", response)
 					}
-					if token := agenttest.DecodeContinuationToken(t, response.ContinuationToken); token.InnerToken != "inner-token" {
-						t.Errorf("continuation token lost its provider value: %q", token.InnerToken)
+					if _, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.Stream(stream), agent.WithContinuationToken(response.ContinuationToken)).Collect(); err != nil || calls != 2 {
+						t.Fatalf("resume of buffered response: calls=%d, error=%v", calls, err)
 					}
 				})
 			}

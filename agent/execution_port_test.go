@@ -870,11 +870,13 @@ func TestExecutionPort_BackgroundResponses_RunAsync_WhenContinuationTokenProvide
 		executionPortMessages(t, messages)
 		return executionPortRun("continued response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{HistoryProvider: history, ContextProviders: []agent.ContextProvider{p}})
-	if _, err := a.Run(t.Context(), nil, agent.WithSession(executionPortSession(t, a)), agent.WithContinuationToken(agenttest.NewContinuationToken(t, "inner"))).Collect(); err != nil {
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(run)}, agent.Config{HistoryProvider: history, ContextProviders: []agent.ContextProvider{p}})
+	session := executionPortSession(t, a)
+	token := pauseRun(t, a, session, nil, &agent.ResponseUpdate{ContinuationToken: "inner"})
+	if _, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token)).Collect(); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || len(history.invoking) != 0 || len(p.invoking) != 0 {
+	if calls != 1 || len(history.invoking) != 1 || len(p.invoking) != 1 {
 		t.Fatalf("provider/history/context calls = %d/%d/%d", calls, len(history.invoking), len(p.invoking))
 	}
 }
@@ -893,12 +895,11 @@ func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenContinuationTok
 		executionPortMessages(t, messages)
 		return executionPortRun("continued response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{HistoryProvider: history, ContextProviders: []agent.ContextProvider{p}})
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type: agenttest.ContinuationTokenType, InnerToken: "inner", InputMessages: []*message.Message{{}},
-	})
-	executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(executionPortSession(t, a)), agent.WithContinuationToken(token), agent.Stream(true)))
-	if calls != 1 || len(history.invoking) != 0 || len(p.invoking) != 0 {
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(run)}, agent.Config{HistoryProvider: history, ContextProviders: []agent.ContextProvider{p}})
+	session := executionPortSession(t, a)
+	token := pauseRun(t, a, session, []*message.Message{message.NewText("input")}, &agent.ResponseUpdate{ContinuationToken: "inner"})
+	executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)))
+	if calls != 1 || len(history.invoking) != 1 || len(p.invoking) != 1 {
 		t.Fatalf("provider/history/context calls = %d/%d/%d", calls, len(history.invoking), len(p.invoking))
 	}
 }
@@ -936,13 +937,10 @@ func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenInputMessagesPr
 		calls++
 		return executionPortConversationRun("conversation-id", "continuation")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(run)}, agent.Config{})
 	session := executionPortSession(t, a)
 	session.SetServiceID("conversation-id")
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type: agenttest.ContinuationTokenType, InnerToken: "inner",
-		InputMessages: []*message.Message{message.NewText("previous message")},
-	})
+	token := pauseRun(t, a, session, []*message.Message{message.NewText("previous message")}, &agent.ResponseUpdate{ContinuationToken: "inner"})
 	updates := executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)))
 	if calls != 1 || len(updates) != 1 {
 		t.Fatalf("provider calls = %d, updates = %d", calls, len(updates))
@@ -955,13 +953,12 @@ func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenResponseUpdates
 		calls++
 		return executionPortConversationRun("conversation-id", "continuation")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(run)}, agent.Config{})
 	session := executionPortSession(t, a)
 	session.SetServiceID("conversation-id")
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type: agenttest.ContinuationTokenType, InnerToken: "inner",
-		ResponseUpdates: []*agent.ResponseUpdate{executionPortUpdate("previous update")},
-	})
+	previous := executionPortUpdate("previous update")
+	previous.ContinuationToken = "inner"
+	token := pauseRun(t, a, session, nil, previous)
 	updates := executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)))
 	if calls != 1 || len(updates) != 1 {
 		t.Fatalf("provider calls = %d, updates = %d", calls, len(updates))
@@ -970,12 +967,10 @@ func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenResponseUpdates
 
 func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenResumingStreaming_UsesInputMessagesFromInitialRunForContextProviderAndChatHistoryProviderAsync(t *testing.T) {
 	history, p := &executionPortHistory{}, &executionPortContext{}
-	a := agent.New(agent.ProviderConfig{Run: executionPortRun()}, agent.Config{HistoryProvider: history, ContextProviders: []agent.ContextProvider{p}})
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type: agenttest.ContinuationTokenType, InnerToken: "inner",
-		InputMessages: []*message.Message{message.NewText("Tell me a story")},
-	})
-	executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(executionPortSession(t, a)), agent.WithContinuationToken(token), agent.Stream(true)))
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(executionPortRun())}, agent.Config{HistoryProvider: history, ContextProviders: []agent.ContextProvider{p}})
+	session := executionPortSession(t, a)
+	token := pauseRun(t, a, session, []*message.Message{message.NewText("Tell me a story")}, &agent.ResponseUpdate{ContinuationToken: "inner"})
+	executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)))
 	if len(history.invoked) != 1 || len(p.invoked) != 1 {
 		t.Fatalf("history/context completions = %d/%d", len(history.invoked), len(p.invoked))
 	}
