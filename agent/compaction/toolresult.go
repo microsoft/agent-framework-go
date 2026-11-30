@@ -121,10 +121,13 @@ func DefaultToolCallFormatter(group *MessageGroup) string {
 			case *message.FunctionCallContent:
 				functionCalls = append(functionCalls, call{id: typed.CallID, name: typed.Name})
 			case *message.FunctionResultContent:
-				if raw, ok := typed.Result.(json.RawMessage); ok {
-					resultsByCallID[typed.CallID] = string(raw)
-				} else {
-					resultsByCallID[typed.CallID] = fmt.Sprint(typed.Result)
+				switch result := typed.Result.(type) {
+				case nil:
+					resultsByCallID[typed.CallID] = ""
+				case json.RawMessage:
+					resultsByCallID[typed.CallID] = string(result)
+				default:
+					resultsByCallID[typed.CallID] = fmt.Sprint(result)
 				}
 				hasFunctionResult = true
 			}
