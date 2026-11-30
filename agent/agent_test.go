@@ -3710,6 +3710,29 @@ func TestAgent_Run_ContinuationToken_PersistsSavedInputMessages(t *testing.T) {
 	}
 }
 
+func TestAgent_FirstContinuationAfterToolRound(t *testing.T) {
+	lookup := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) { return "Monday", nil })
+	runner := agenttest.Runner{Responses: agenttest.NewResponseBuilder().
+		AddFunctionCall("call", "lookup", "{}").NewTurn().
+		AddText("Mon").Add(&agent.ResponseUpdate{Contents: message.NewText("day").Contents, ContinuationToken: "cursor"}).AddText("!").Build()}
+	a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}},
+		agent.Config{Tools: []tool.Tool{lookup}})
+	s := new(agent.Session)
+	if _, err := a.RunText(t.Context(), "Which day?", agent.WithSession(s), agent.AllowBackgroundResponses(true), agent.Stream(true)).Collect(); err != nil {
+		t.Fatal(err)
+	}
+	history, err := s.InMemoryHistory("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	executionPortHistoryTypes(t, history,
+		[]message.Role{message.RoleUser, message.RoleAssistant, message.RoleTool, message.RoleAssistant},
+		[]reflect.Type{nil, reflect.TypeFor[*message.FunctionCallContent](), reflect.TypeFor[*message.FunctionResultContent](), nil})
+	if history[0].String() != "Which day?" || history[3].String() != "Monday!" {
+		t.Fatalf("stored turn = %v", history)
+	}
+}
+
 func TestAgent_Run_UsesConfigContextProvider(t *testing.T) {
 	provideCalled := false
 	runCalled := false
