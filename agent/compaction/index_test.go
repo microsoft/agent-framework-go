@@ -278,6 +278,31 @@ func TestMessageIndex_UpdatePreservesStateFromCompactedProjection(t *testing.T) 
 	}
 }
 
+func TestMessageIndex_UpdateIdenticalExchanges(t *testing.T) {
+	exchange := func() []*message.Message {
+		return []*message.Message{
+			textMessage(message.RoleUser, "continue"),
+			textMessage(message.RoleAssistant, "Working."),
+		}
+	}
+	full := append(exchange(), exchange()...)
+	index := compaction.CreateMessageIndex(full, nil)
+	for _, group := range index.TurnGroups(1) {
+		group.IsExcluded = true
+	}
+	retained := index.IncludedMessages()
+	index.Update(full)
+	if got := index.IncludedMessages(); !slices.Equal(got, retained) {
+		t.Fatalf("full-history retry returned %d messages, want the retained exchange", len(got))
+	}
+
+	projected := append(retained, exchange()...)
+	index.Update(projected)
+	if got := index.IncludedMessages(); !slices.Equal(got, projected) {
+		t.Fatalf("compacted replay returned %d messages, want the retained and new exchanges", len(got))
+	}
+}
+
 func TestMessageIndex_UpdateWithTrailingSummary(t *testing.T) {
 	summary := textMessage(message.RoleAssistant, "Done")
 	summary.AdditionalProperties = map[string]any{"_is_summary": true}
@@ -292,8 +317,21 @@ func TestMessageIndex_UpdateWithTrailingSummary(t *testing.T) {
 	// An ordinary reply can have the same text as the summary.
 	full := append(turnMessages(1), textMessage(message.RoleAssistant, "Done"))
 	index.Update(full)
+	if got := index.IncludedMessages(); !slices.Equal(got, full) {
+		t.Fatal("replacing the caller-supplied summary should rebuild with the ordinary reply")
+	}
+
+	// A generated summary can end the projection while the full history ends
+	// one message earlier. Replaying the projection must consume the summary.
+	index = compaction.CreateMessageIndex(full, nil)
+	index.AddGroup(compaction.GroupKindSummary, []*message.Message{summary}, new(1))
+	projected := index.IncludedMessages()
+	index.Update(projected)
+	if got := index.IncludedMessages(); !slices.Equal(got, projected) {
+		t.Fatalf("generated summary replay returned %d messages, want %d", len(got), len(projected))
+	}
 	if got := index.RawMessageCount(); got != len(full) {
-		t.Fatalf("raw messages after new reply = %d, want %d", got, len(full))
+		t.Fatalf("raw messages after generated summary replay = %d, want %d", got, len(full))
 	}
 }
 
