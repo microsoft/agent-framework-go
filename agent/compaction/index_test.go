@@ -631,6 +631,30 @@ func TestMessageIndex_CreateDefaultTokenCountIsHeuristic(t *testing.T) {
 	}
 }
 
+func TestMessageIndex_NilToolResultSize(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		result    any
+		wantBytes int
+	}{
+		{"absent", nil, 10},
+		{"literal nil text", "<nil>", 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			index := compaction.CreateMessageIndex([]*message.Message{
+				functionCallMessage("c1", "lookup"),
+				functionResultMessage("c1", tc.result),
+			}, nil)
+			if got := index.IncludedByteCount(); got != tc.wantBytes {
+				t.Errorf("IncludedByteCount() = %d, want %d", got, tc.wantBytes)
+			}
+			if got, want := compaction.TokensExceed(2)(index), tc.wantBytes/4 > 2; got != want {
+				t.Errorf("TokensExceed(2) = %t, want %t", got, want)
+			}
+		})
+	}
+}
+
 func TestMessageIndex_CreateNonTextContentHasAccurateCounts(t *testing.T) {
 	index := compaction.CreateMessageIndex([]*message.Message{
 		functionCallMessage("call1", "get_weather"),

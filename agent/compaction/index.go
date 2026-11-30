@@ -413,6 +413,9 @@ func computeContentByteCount(content message.Content) int {
 	case *message.FunctionCallContent:
 		return stringByteCount(typed.CallID) + stringByteCount(typed.Name) + stringByteCount(typed.Arguments)
 	case *message.FunctionResultContent:
+		if typed.Result == nil {
+			return stringByteCount(typed.CallID)
+		}
 		if raw, ok := typed.Result.(json.RawMessage); ok {
 			return stringByteCount(typed.CallID) + len(raw)
 		}
