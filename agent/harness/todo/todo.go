@@ -340,7 +340,7 @@ func (p *Provider) createTools(session *agent.Session) []tool.FuncTool {
 			Description: "Retrieve the list of incomplete todo items.",
 		},
 		func(ctx context.Context, _ struct{}) ([]Item, error) {
-			return p.RemainingTodos(session), nil
+			return queryResult(p.RemainingTodos(session)), nil
 		},
 	)
 
@@ -350,11 +350,19 @@ func (p *Provider) createTools(session *agent.Session) []tool.FuncTool {
 			Description: "Retrieve the full list of todo items, both complete and incomplete.",
 		},
 		func(ctx context.Context, _ struct{}) ([]Item, error) {
-			return p.AllTodos(session), nil
+			return queryResult(p.AllTodos(session)), nil
 		},
 	)
 
 	return []tool.FuncTool{addTool, completeTool, removeTool, getRemainingTool, getAllTool}
+}
+
+// queryResult keeps empty tool results encoded as JSON arrays.
+func queryResult(items []Item) []Item {
+	if items == nil {
+		return []Item{}
+	}
+	return items
 }
 
 func remainingItems(items []Item) []Item {

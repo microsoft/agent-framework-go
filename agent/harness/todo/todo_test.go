@@ -672,6 +672,31 @@ func todoToolItems(t *testing.T, opts []agent.Option, name string) []todo.Item {
 	return items
 }
 
+func TestQueryTools_EmptyResultsEncodeAsArrays(t *testing.T) {
+	_, opts, err := invokeProvider(todo.New(nil), t.Context(), nil, sessionOpts()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEmpty := func(name string) {
+		t.Helper()
+		result, err := json.Marshal(todoToolItems(t, opts, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(result) != "[]" {
+			t.Errorf("%s result = %s, want []", name, result)
+		}
+	}
+
+	checkEmpty("todos_get_all")
+	checkEmpty("todos_get_remaining")
+	callTool(t, opts, "todos_add", `{"todos":[{"title":"Write tests"}]}`)
+	if n := callTool(t, opts, "todos_complete", `{"items":[{"id":1,"reason":"Done"}]}`); n != "1" {
+		t.Fatalf("completed %s items, want 1", n)
+	}
+	checkEmpty("todos_get_remaining")
+}
+
 func TestProvide_BuilderSnapshotMutationDoesNotAffectState(t *testing.T) {
 	var snapshot []todo.Item
 	p := todo.New(&todo.Options{TodoListMessageBuilder: func(items []todo.Item) string {
