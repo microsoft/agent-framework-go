@@ -3716,24 +3716,51 @@ func TestAgent_Run_ContinuationToken_PersistsSavedInputMessages(t *testing.T) {
 
 func TestAgent_FirstContinuationAfterToolRound(t *testing.T) {
 	lookup := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) { return "Monday", nil })
-	runner := agenttest.Runner{Responses: agenttest.NewResponseBuilder().
-		AddFunctionCall("call", "lookup", "{}").NewTurn().
-		AddText("Mon").Add(&agent.ResponseUpdate{Contents: message.NewText("day").Contents, ContinuationToken: "cursor"}).AddText("!").Build()}
-	a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}},
-		agent.Config{Tools: []tool.Tool{lookup}})
-	s := new(agent.Session)
-	if _, err := a.RunText(t.Context(), "Which day?", agent.WithSession(s), agent.AllowBackgroundResponses(true), agent.Stream(true)).Collect(); err != nil {
-		t.Fatal(err)
-	}
-	history, err := s.InMemoryHistory("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	executionPortHistoryTypes(t, history,
-		[]message.Role{message.RoleUser, message.RoleAssistant, message.RoleTool, message.RoleAssistant},
-		[]reflect.Type{nil, reflect.TypeFor[*message.FunctionCallContent](), reflect.TypeFor[*message.FunctionResultContent](), nil})
-	if history[0].String() != "Which day?" || history[3].String() != "Monday!" {
-		t.Fatalf("stored turn = %v", history)
+	for _, mode := range []string{"uninterrupted", "resumed"} {
+		t.Run(mode, func(t *testing.T) {
+			turns := agenttest.NewResponseBuilder().AddFunctionCall("call", "lookup", "{}").NewTurn().
+				AddText("Mon").Add(&agent.ResponseUpdate{Contents: message.NewText("day").Contents, ContinuationToken: "cursor"})
+			if mode == "resumed" {
+				turns.NewTurn()
+			}
+			runner := agenttest.Runner{Responses: turns.AddText("!").Build()}
+			a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}},
+				agent.Config{Tools: []tool.Tool{lookup}})
+			s := new(agent.Session)
+			opts := []agent.Option{agent.WithSession(s), agent.Stream(true)}
+			if mode == "uninterrupted" {
+				opts = append(opts, agent.AllowBackgroundResponses(true))
+			}
+			var ref string
+			for update, err := range a.RunText(t.Context(), "Which day?", opts...) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "resumed" && update.ContinuationToken != "" {
+					ref = update.ContinuationToken
+					break
+				}
+			}
+			if mode == "resumed" {
+				if ref == "" {
+					t.Fatal("stream ended without a checkpoint after the tool round")
+				}
+				last, err := a.Run(t.Context(), nil, agent.WithSession(s), agent.Stream(true), agent.WithContinuationToken(ref)).Collect()
+				if err != nil || last.String() != "!" {
+					t.Fatalf("resumed output = %q, err = %v; want only !", last, err)
+				}
+			}
+			history, err := s.InMemoryHistory("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			executionPortHistoryTypes(t, history,
+				[]message.Role{message.RoleUser, message.RoleAssistant, message.RoleTool, message.RoleAssistant},
+				[]reflect.Type{nil, reflect.TypeFor[*message.FunctionCallContent](), reflect.TypeFor[*message.FunctionResultContent](), nil})
+			if history[0].String() != "Which day?" || history[3].String() != "Monday!" {
+				t.Fatalf("stored turn = %v", history)
+			}
+		})
 	}
 }
 
