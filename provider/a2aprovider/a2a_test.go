@@ -1872,6 +1872,53 @@ func TestRunStreamingWithContinuationToken_PassesCorrectTaskID(t *testing.T) {
 	}
 }
 
+func TestRunStreamingWithContinuationToken_ReconnectsAfterInterruption(t *testing.T) {
+	const taskID = "task-123"
+	transport := &mockA2ATransport{
+		streamingResponsesToReturn: []a2a.Event{
+			&a2a.Task{ID: taskID, ContextID: "ctx-456", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+			&a2a.TaskStatusUpdateEvent{TaskID: taskID, ContextID: "ctx-456", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+		},
+		subscribeResponseToReturn: &a2a.Message{
+			ID: "reply", Role: a2a.MessageRoleAgent, TaskID: taskID,
+			Parts: a2a.ContentParts{a2a.NewTextPart("task complete")},
+		},
+	}
+	a := newTestAgent(transport, agent.Config{})
+	ctx := t.Context()
+	session, err := a.CreateSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var token string
+	for update, err := range a.RunText(ctx, "start", agent.WithSession(session), agent.Stream(true)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if update != nil {
+			token = update.ContinuationToken
+		}
+		break
+	}
+	if token == "" {
+		t.Fatal("first streamed task update has no continuation token")
+	}
+
+	response, err := a.Run(ctx, nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := transport.requestMethods, []string{"SendStreamingMessage", "SubscribeToTask"}; !slices.Equal(got, want) {
+		t.Errorf("request methods = %v, want %v", got, want)
+	}
+	if req := transport.capturedSubscribeToTaskReq; req == nil || req.ID != taskID {
+		t.Errorf("SubscribeToTask request = %+v, want task ID %q", req, taskID)
+	}
+	if got := response.String(); got != "task complete" {
+		t.Errorf("resumed text = %q, want %q", got, "task complete")
+	}
+}
+
 func TestRunStreamingWithContinuationTokenWhenSubscribeFailsWithUnsupportedOperationFallsBackToGetTask(t *testing.T) {
 	const taskID = "completed-task-123"
 	const contextID = "ctx-completed"
