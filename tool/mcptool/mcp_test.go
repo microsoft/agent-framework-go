@@ -666,7 +666,7 @@ func TestAddToolReturnsStructuredResult(t *testing.T) {
 	if !ok {
 		t.Fatalf("StructuredContent is %T, want map[string]any", result.StructuredContent)
 	}
-	if structured["answer"] != float64(42) {
+	if structured["answer"] != json.Number("42") {
 		t.Fatalf("structured answer = %v, want 42", structured["answer"])
 	}
 	if len(result.Content) != 1 {
@@ -1005,7 +1005,7 @@ func TestAddToolReturnsJSONTextResults(t *testing.T) {
 			result:           json.RawMessage(`{"key":"value","number":42}`),
 			wantText:         `{"key":"value","number":42}`,
 			wantStructured:   true,
-			wantStructuredKV: map[string]any{"key": "value", "number": float64(42)},
+			wantStructuredKV: map[string]any{"key": "value", "number": json.Number("42")},
 		},
 		{
 			name:     "json array",
@@ -1282,7 +1282,7 @@ func TestCallReturnsEmptyAndStructuredOnlyMCPResults(t *testing.T) {
 			t.Fatalf("RawRepresentation is %T, want *mcp.CallToolResult", text.Header().RawRepresentation)
 		}
 		structured := mustMap(t, rawResult.StructuredContent)
-		if structured["key"] != "value" || structured["number"] != float64(42) {
+		if structured["key"] != "value" || structured["number"] != json.Number("42") {
 			t.Fatalf("raw structured content = %#v, want key/value and number 42", structured)
 		}
 	})
