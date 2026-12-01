@@ -7485,7 +7485,7 @@ func TestResponsesRejectsInvalidCursorBeforeRetrieval(t *testing.T) {
 		`not-json`,
 		`{"sequence_number":0}`,
 		`{"response_id":" ","sequence_number":0}`,
-		`{"response_id":"resp_pending","sequence_number":-1}`,
+		`{"response_id":"resp_pending","sequence_number":"bad"}`,
 	} {
 		for _, stream := range []bool{false, true} {
 			_, err := a.Run(t.Context(), nil, agent.Stream(stream), agent.WithContinuationToken(agenttest.NewContinuationToken(t, cursor))).Collect()
@@ -7521,7 +7521,7 @@ func TestResponsesRetrievalIgnoresCreateOptions(t *testing.T) {
 							return
 						}
 						w.Header().Set("Content-Type", "text/event-stream")
-						_, _ = fmt.Fprintf(w, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":1,\"response\":{\"id\":\"resp_pending\",\"status\":\"in_progress\",\"background\":true%s}}\n\n", tc.getFields)
+						_, _ = fmt.Fprintf(w, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":-1,\"response\":{\"id\":\"resp_pending\",\"status\":\"in_progress\",\"background\":true%s}}\n\n", tc.getFields)
 						return
 					}
 					gets.Add(1)
@@ -7530,7 +7530,7 @@ func TestResponsesRetrievalIgnoresCreateOptions(t *testing.T) {
 					}
 					response := `{"id":"resp_pending","object":"response","status":"completed","output":[{"type":"message","id":"msg_done","role":"assistant","content":[{"type":"output_text","text":"done"}]}]` + tc.getFields + `}`
 					if stream {
-						wantAfter := "1"
+						wantAfter := "-1"
 						if tc.startPolling {
 							wantAfter = "0"
 						}
@@ -7541,6 +7541,9 @@ func TestResponsesRetrievalIgnoresCreateOptions(t *testing.T) {
 						_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_done\",\"delta\":\"done\"}\n\n")
 						_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3,\"response\":%s}\n\n", response)
 					} else {
+						if r.URL.Query().Has("starting_after") {
+							t.Error("polling sent a stream position")
+						}
 						w.Header().Set("Content-Type", "application/json")
 						_, _ = io.WriteString(w, response)
 					}

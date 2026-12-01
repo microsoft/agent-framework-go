@@ -141,8 +141,8 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 				yield(nil, errors.New("messages are not allowed when continuing a background response using a continuation token"))
 				return
 			}
-			if err := json.Unmarshal([]byte(token), &ct); err != nil || strings.TrimSpace(ct.ResponseID) == "" || ct.SequenceNumber < 0 {
-				yield(nil, errors.New("openaiprovider: invalid Responses continuation token: expected a response ID and a nonnegative sequence number"))
+			if err := json.Unmarshal([]byte(token), &ct); err != nil || strings.TrimSpace(ct.ResponseID) == "" {
+				yield(nil, errors.New("openaiprovider: invalid Responses continuation token: expected a nonblank response ID and an optional integer sequence number"))
 				return
 			}
 			request.resumeID = ct.ResponseID
