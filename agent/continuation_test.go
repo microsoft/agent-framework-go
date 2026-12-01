@@ -3,11 +3,24 @@
 package agent
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"iter"
 	"testing"
 
 	"github.com/microsoft/agent-framework-go/message"
 )
+
+func sessionJSON(t *testing.T, s *Session) []byte {
+	t.Helper()
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
 
 func continuationPortFixture(t *testing.T) (string, []*message.Message, []*ResponseUpdate) {
 	t.Helper()
@@ -61,22 +74,107 @@ func TestContinuationToken_EncodedRoundtrip(t *testing.T) {
 	assertContinuationPortState(t, state, inputs, updates)
 }
 
+const testProviderCursor = "\x01\x02\x03\x04\x05"
+
+func issueTestContinuation(t *testing.T, input *message.Message) (*Agent, *Session, *ResponseUpdate) {
+	t.Helper()
+	a := New(ProviderConfig{Run: func(_ context.Context, _ []*message.Message, opts ...Option) iter.Seq2[*ResponseUpdate, error] {
+		return func(yield func(*ResponseUpdate, error) bool) {
+			if cursor, ok := GetOption(opts, WithContinuationToken); ok {
+				if cursor != testProviderCursor {
+					t.Fatal("provider did not receive its issued cursor")
+				}
+				yield(&ResponseUpdate{Role: message.RoleAssistant, Contents: message.NewText(" done").Contents}, nil)
+				return
+			}
+			yield(&ResponseUpdate{Role: message.RoleAssistant, Contents: message.NewText("partial").Contents, ContinuationToken: testProviderCursor}, nil)
+		}
+	}}, Config{})
+	s := &Session{}
+	for update, err := range a.RunMessage(t.Context(), input, WithSession(s), Stream(true)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, s, update
+	}
+	t.Fatal("expected a pending update")
+	return nil, nil, nil
+}
+
 func TestContinuationToken_JSONRoundtrip(t *testing.T) {
-	token, inputs, updates := continuationPortFixture(t)
-	data, err := json.Marshal(token)
+	a, s, pending := issueTestContinuation(t, message.NewText("input"))
+	data, err := json.Marshal(pending)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored string
+	var restored ResponseUpdate
 	if err := json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
 	}
-	state, err := parseContinuationToken(restored)
+	response, err := a.Run(t.Context(), nil, WithSession(s), WithContinuationToken(restored.ContinuationToken), Stream(true)).Collect()
+	if err != nil || response.String() != " done" {
+		t.Fatalf("resume from JSON update: response=%q, err=%v", response, err)
+	}
+}
+
+func TestContinuationCheckpointFreezesTranscript(t *testing.T) {
+	input := message.NewText("original input")
+	a, s, pending := issueTestContinuation(t, input)
+	input.Contents[0].(*message.TextContent).Text = "edited input"
+	pending.Contents[0].(*message.TextContent).Text = "edited update"
+	if _, err := a.Run(t.Context(), nil, WithSession(s), WithContinuationToken(pending.ContinuationToken), Stream(true)).Collect(); err != nil {
+		t.Fatal(err)
+	}
+	history, err := s.InMemoryHistory("")
+	if err != nil || len(history) != 2 || history[0].String() != "original input" || history[1].String() != "partial done" {
+		t.Fatalf("resumed history = %v, err = %v", history, err)
+	}
+}
+
+func TestContinuationRetryAfterInterruption(t *testing.T) {
+	var attempts int
+	interrupted := errors.New("interrupted")
+	a := New(ProviderConfig{Run: func(_ context.Context, _ []*message.Message, opts ...Option) iter.Seq2[*ResponseUpdate, error] {
+		return func(yield func(*ResponseUpdate, error) bool) {
+			cursor, resuming := GetOption(opts, WithContinuationToken)
+			if !resuming {
+				yield(&ResponseUpdate{ContinuationToken: "cursor"}, nil)
+				return
+			}
+			if cursor != "cursor" {
+				t.Fatal("provider did not receive its issued cursor")
+			}
+			attempts++
+			if attempts == 1 {
+				yield(nil, interrupted)
+				return
+			}
+			yield(&ResponseUpdate{Contents: message.NewText("done").Contents}, nil)
+		}
+	}}, Config{})
+	s := &Session{}
+	initial, err := a.RunText(t.Context(), "input", WithSession(s), AllowBackgroundResponses(true)).Collect()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restored != token {
-		t.Fatalf("restored token = %q, want %q", restored, token)
+	if initial.ContinuationToken == "" {
+		t.Fatal("expected a pending response")
 	}
-	assertContinuationPortState(t, state, inputs, updates)
+	resume := func() (*Response, error) {
+		return a.Run(t.Context(), nil, WithSession(s), WithContinuationToken(initial.ContinuationToken)).Collect()
+	}
+	before := sessionJSON(t, s)
+	if _, err := resume(); !errors.Is(err, interrupted) {
+		t.Fatalf("first poll: %v, want the interruption", err)
+	}
+	if !bytes.Equal(before, sessionJSON(t, s)) {
+		t.Fatal("interrupted poll changed the session")
+	}
+	response, err := resume()
+	if err != nil {
+		t.Fatalf("retry after interruption: %v", err)
+	}
+	if got := response.String(); got != "done" || attempts != 2 {
+		t.Fatalf("response = %q after %d polls, want %q after two", got, attempts, "done")
+	}
 }

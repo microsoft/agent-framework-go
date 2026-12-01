@@ -341,9 +341,6 @@ func (a *Agent) invoke(ctx context.Context, messages []*message.Message, options
 			return
 		}
 		continuationToken := continuationState.InnerToken
-		if rawContinuationToken != "" && continuationToken != rawContinuationToken {
-			options = append(slices.Clone(options), WithContinuationToken(continuationToken))
-		}
 		noSession, _ := GetOption(options, noSessionProvided)
 		stream, _ := GetOption(options, Stream)
 		inputMessages := messages
@@ -402,7 +399,16 @@ func (a *Agent) invoke(ctx context.Context, messages []*message.Message, options
 		if trackContinuationUpdates {
 			state.continuationUpdates = cloneResponseUpdates(continuationState.ResponseUpdates)
 		}
-		for update, err := range a.providerPipeline(ctx, messages, options...) {
+		providerOptions := options
+		if continuationToken != "" {
+			providerOptions = append(slices.Clone(options), WithContinuationToken(continuationToken))
+			if saved := continuationState.ResponseUpdates; len(saved) != 0 {
+				if last := saved[len(saved)-1]; last != nil {
+					providerOptions = append(providerOptions, agentopts.ContinuationHistory{ResponseID: last.ResponseID, ConversationID: last.ConversationID})
+				}
+			}
+		}
+		for update, err := range a.providerPipeline(ctx, messages, providerOptions...) {
 			if update != nil {
 				a.setAuthor(update)
 				if update.ConversationID != nil {
@@ -615,6 +621,15 @@ func (a *Agent) prepareRun(ctx context.Context, messages []*message.Message, opt
 		optionsOwned = true
 	}
 
+	if token, _ := GetOption(options, WithContinuationToken); token != "" {
+		if _, err := parseContinuationToken(token); err != nil {
+			return nil, nil, nil, err
+		}
+		if len(messages) > 0 {
+			return nil, nil, nil, errors.New("messages are not allowed when continuing a background response using a continuation token")
+		}
+	}
+
 	if session, ok := GetOption(options, WithSession); !ok || session == nil {
 		if allowBackgroundResponses, ok := GetOption(options, AllowBackgroundResponses); ok && allowBackgroundResponses {
 			// Background responses require an explicit session to avoid inconsistent
@@ -643,15 +658,6 @@ func (a *Agent) prepareRun(ctx context.Context, messages []*message.Message, opt
 		session.initState()
 	}
 
-	continuationToken, _ := GetOption(options, WithContinuationToken)
-	if continuationToken != "" {
-		if _, err := parseContinuationToken(continuationToken); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	if continuationToken != "" && len(messages) > 0 {
-		return nil, nil, nil, errors.New("messages are not allowed when continuing a background response using a continuation token")
-	}
 	// Add agent identity to context so that middlewares can log it.
 	ctx = context.WithValue(ctx, agentKey{}, a)
 

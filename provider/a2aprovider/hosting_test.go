@@ -17,7 +17,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/microsoft/agent-framework-go/agent"
-	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/provider/a2aprovider"
 )
@@ -217,22 +216,35 @@ func TestRequestHandler_OnSendMessageContinuation_UsesStoredContinuationToken(t 
 		resumedToken, _ = agent.GetOption(options, agent.WithContinuationToken)
 		resumedMessageCount = len(messagesIn)
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
+			if resumedToken == "" {
+				yield(&agent.ResponseUpdate{ContinuationToken: "inner-token"}, nil)
+				return
+			}
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "done"}}}, nil)
 		}
 	})
+	session := &agent.Session{}
+	initial, err := a.RunText(t.Context(), "start", agent.WithSession(session)).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
 	storedTask := &a2a.Task{
 		ID:        a2a.NewTaskID(),
 		ContextID: "ctx-continuation",
 		Status:    a2a.TaskStatus{State: a2a.TaskStateWorking},
 		Metadata: map[string]any{
-			"__a2a__continuationToken": agenttest.NewContinuationToken(t, "inner-token"),
+			"__a2a__continuationToken": initial.ContinuationToken,
 		},
 	}
 	store := taskstore.NewInMemory(nil)
 	if _, err := store.Create(t.Context(), storedTask); err != nil {
 		t.Fatal(err)
 	}
-	h := newRequestHandler(a, a2aprovider.ExecutorConfig{}, a2asrv.WithTaskStore(store))
+	sessions := a2aprovider.NewInMemorySessionStore()
+	if err := sessions.Save(t.Context(), storedTask.ContextID, session); err != nil {
+		t.Fatal(err)
+	}
+	h := newRequestHandler(a, a2aprovider.ExecutorConfig{SessionStore: sessions}, a2asrv.WithTaskStore(store))
 	continueMessage := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("continue"))
 	continueMessage.TaskID = storedTask.ID
 	continueMessage.ContextID = storedTask.ContextID

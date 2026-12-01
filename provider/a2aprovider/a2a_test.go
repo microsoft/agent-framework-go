@@ -1345,6 +1345,10 @@ func TestRunValidatesRequestedContextID(t *testing.T) {
 							opts = append(opts, agent.WithSession(session))
 						}
 						a := newTestAgent(transport, agent.Config{})
+						before, err := session.MarshalJSON()
+						if err != nil {
+							t.Fatal(err)
+						}
 						response, err := a.Run(t.Context(), messages, opts...).Collect()
 						if !continuation {
 							if transport.capturedMessageSendParams == nil || transport.capturedMessageSendParams.Message.ContextID != "ctx-request" {
@@ -1355,8 +1359,12 @@ func TestRunValidatesRequestedContextID(t *testing.T) {
 							if err == nil || !strings.Contains(err.Error(), "mismatched context ID") {
 								t.Fatalf("error = %v, want mismatched context ID", err)
 							}
-							if session.ServiceID() != "" || latestTaskID(session) != "" {
-								t.Fatalf("invalid response changed session: context=%q, task=%q", session.ServiceID(), latestTaskID(session))
+							after, err := session.MarshalJSON()
+							if err != nil {
+								t.Fatal(err)
+							}
+							if !slices.Equal(before, after) {
+								t.Fatal("mismatched context ID changed the session")
 							}
 							return
 						}
@@ -1861,6 +1869,53 @@ func TestRunStreamingWithContinuationToken_PassesCorrectTaskID(t *testing.T) {
 	}
 	if got := string(transport.capturedSubscribeToTaskReq.ID); got != expectedTaskID {
 		t.Errorf("SubscribeToTaskRequest.ID = %q, want %q", got, expectedTaskID)
+	}
+}
+
+func TestRunStreamingWithContinuationToken_ReconnectsAfterInterruption(t *testing.T) {
+	const taskID = "task-123"
+	transport := &mockA2ATransport{
+		streamingResponsesToReturn: []a2a.Event{
+			&a2a.Task{ID: taskID, ContextID: "ctx-456", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+			&a2a.TaskStatusUpdateEvent{TaskID: taskID, ContextID: "ctx-456", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+		},
+		subscribeResponseToReturn: &a2a.Message{
+			ID: "reply", Role: a2a.MessageRoleAgent, TaskID: taskID,
+			Parts: a2a.ContentParts{a2a.NewTextPart("task complete")},
+		},
+	}
+	a := newTestAgent(transport, agent.Config{})
+	ctx := t.Context()
+	session, err := a.CreateSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var token string
+	for update, err := range a.RunText(ctx, "start", agent.WithSession(session), agent.Stream(true)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if update != nil {
+			token = update.ContinuationToken
+		}
+		break
+	}
+	if token == "" {
+		t.Fatal("first streamed task update has no continuation token")
+	}
+
+	response, err := a.Run(ctx, nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := transport.requestMethods, []string{"SendStreamingMessage", "SubscribeToTask"}; !slices.Equal(got, want) {
+		t.Errorf("request methods = %v, want %v", got, want)
+	}
+	if req := transport.capturedSubscribeToTaskReq; req == nil || req.ID != taskID {
+		t.Errorf("SubscribeToTask request = %+v, want task ID %q", req, taskID)
+	}
+	if got := response.String(); got != "task complete" {
+		t.Errorf("resumed text = %q, want %q", got, "task complete")
 	}
 }
 
@@ -2802,11 +2857,6 @@ func TestRunWithSubmittedTaskResponseMetadata(t *testing.T) {
 	} else if raw.ID != "task-789" {
 		t.Errorf("raw task ID = %q, want task-789", raw.ID)
 	}
-	if result.ContinuationToken == "" {
-		t.Error("continuation token is empty")
-	} else if got := agenttest.DecodeContinuationToken(t, result.ContinuationToken).InnerToken; got != "task-789" {
-		t.Errorf("continuation task ID = %q, want task-789", got)
-	}
 	if session.ServiceID() != "context-456" || latestTaskID(session) != "task-789" {
 		t.Errorf("session IDs = %q, %q, want context-456 and task-789", session.ServiceID(), latestTaskID(session))
 	}
@@ -2818,6 +2868,16 @@ func TestRunWithSubmittedTaskResponseMetadata(t *testing.T) {
 	}
 	if got := result.AdditionalProperties["count"]; got != 42 {
 		t.Errorf("count = %#v, want 42", got)
+	}
+
+	if result.ContinuationToken == "" {
+		t.Fatal("continuation token is empty")
+	}
+	if _, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(result.ContinuationToken)).Collect(); err != nil {
+		t.Fatalf("resume submitted task: %v", err)
+	}
+	if req := transport.capturedGetTaskReq; req == nil || req.ID != "task-789" {
+		t.Errorf("GetTask request = %+v, want task-789", req)
 	}
 }
 

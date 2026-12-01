@@ -48,18 +48,13 @@ func main() {
 
 	query := "Conduct a comprehensive analysis of quantum computing applications in cryptography, including recent breakthroughs, implementation challenges, and future roadmap. Please include diagrams and visual representations to illustrate complex concepts."
 
-	var continuationToken, continuationContextID string
+	var continuationToken string
 	for update, err := range remoteAgent.RunText(ctx, query, agent.WithSession(session), agent.Stream(true)) {
 		if err != nil {
 			demo.Panic(err)
 		}
 		if update != nil {
-			if update.ContinuationToken != "" {
-				continuationToken = update.ContinuationToken
-			}
-			if update.ConversationID != nil {
-				continuationContextID = *update.ConversationID
-			}
+			continuationToken = update.ContinuationToken
 		}
 		break
 	}
@@ -69,19 +64,12 @@ func main() {
 		return
 	}
 
-	demo.Assistantf("Reconnecting to task %s...", continuationToken)
-	options := []agent.Option{
+	demo.Assistant("Reconnecting to the task stream...")
+	for update, err := range remoteAgent.Run(
+		ctx, nil,
 		agent.WithSession(session),
 		agent.WithContinuationToken(continuationToken),
 		agent.Stream(true),
-	}
-	if continuationContextID != "" {
-		options = append(options, agent.WithServiceID(continuationContextID))
-	}
-	for update, err := range remoteAgent.Run(
-		ctx,
-		nil,
-		options...,
 	) {
 		if err != nil {
 			demo.Panic(err)
