@@ -28,8 +28,16 @@ func NewInMemoryManager() Manager {
 	return &inMemoryManager{}
 }
 
-// NewJSONManager creates a new instance of the [Manager]
-// that uses JSON serialization for checkpoint data.
+// NewJSONManager creates a [Manager] that stores checkpoint state as JSON.
+// A restored checkpoint contains executable workflow state, including queued
+// internal messages, outstanding requests, executor state, and tool-related state.
+//
+// JSON validation, session ID matching, checkpoint index membership, and
+// workflow topology compatibility are correctness checks. They do not
+// authenticate checkpoints or protect their integrity. See the package's
+// [Security] section.
+//
+// [Security]: https://pkg.go.dev/github.com/microsoft/agent-framework-go/workflow/checkpoint#hdr-Security
 func NewJSONManager(store Store[json.RawMessage]) Manager {
 	if store == nil {
 		panic("checkpoint: store cannot be nil")
