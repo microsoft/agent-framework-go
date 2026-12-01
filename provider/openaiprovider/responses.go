@@ -29,6 +29,7 @@ import (
 	"github.com/microsoft/agent-framework-go/tool"
 	"github.com/microsoft/agent-framework-go/tool/hostedtool"
 	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
@@ -47,6 +48,9 @@ func NewAgent(oclient openai.Client, config AgentConfig) *agent.Agent {
 }
 
 // NewResponsesAgent creates an agent backed by the OpenAI Responses API.
+// Streaming a background response starts after the event identified by the
+// continuation token, or without an offset if the token has no event position.
+// Polling tokens carry only the response ID.
 func NewResponsesAgent(oclient openai.Client, config AgentConfig) *agent.Agent {
 	c := &responsesClient{
 		client: oclient,
@@ -133,7 +137,6 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 		stream, _ := agent.GetOption(options, agent.Stream)
 
 		var request responsesRequest
-		var ct continuationToken
 		var resp *responses.Response
 		var err error
 		if token, _ := agent.GetOption(options, agent.WithContinuationToken); token != "" {
@@ -141,6 +144,7 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 				yield(nil, errors.New("messages are not allowed when continuing a background response using a continuation token"))
 				return
 			}
+			var ct continuationToken
 			if err := json.Unmarshal([]byte(token), &ct); err != nil || strings.TrimSpace(ct.ResponseID) == "" {
 				yield(nil, errors.New("openaiprovider: invalid Responses continuation token: expected a nonblank response ID and an optional integer sequence number"))
 				return
@@ -149,9 +153,12 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 			request.storeDisabled = a.config.DisableStoreOutput
 			historyID := request.resumeHistory(options)
 			if stream {
-				events := a.client.Responses.GetStreaming(ctx, ct.ResponseID, responses.ResponseGetParams{
-					StartingAfter: openai.Int(ct.SequenceNumber),
-				}, telemetryOption)
+				var params responses.ResponseGetParams
+				if ct.SequenceNumber != nil {
+					params.StartingAfter = openai.Int(*ct.SequenceNumber)
+				}
+				// GetStreaming sets stream in the body; Responses retrieval takes it in the query.
+				events := a.client.Responses.GetStreaming(ctx, ct.ResponseID, params, option.WithQuery("stream", "true"), telemetryOption)
 				request.readStream(ctx, events, true, historyID, yield)
 				return
 			}
@@ -179,7 +186,7 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 			yield(nil, err)
 			return
 		}
-		responsesProcessResponse(resp, ct.SequenceNumber, request.recordResponse(ctx, resp), yield)
+		responsesProcessResponse(resp, request.recordResponse(ctx, resp), yield)
 	}
 }
 
@@ -1059,8 +1066,8 @@ func schemaToMap(schema any) (map[string]any, error) {
 	return schemaMap, nil
 }
 
-func responsesProcessResponse(resp *responses.Response, seqNum int64, conversationID *string, yield func(*agent.ResponseUpdate, error) bool) {
-	contToken := createContinuationToken(resp.ID, seqNum, resp.Status, resp.Background)
+func responsesProcessResponse(resp *responses.Response, conversationID *string, yield func(*agent.ResponseUpdate, error) bool) {
+	contToken := createContinuationToken(resp.ID, nil, resp.Status, resp.Background)
 
 	// The Responses API reports status "completed" even for turns that only
 	// emitted function calls, so synthesize the tool_calls finish reason when
@@ -1379,6 +1386,7 @@ func responsesErrorContent(msg string, code string, details string) *message.Err
 
 type responsesStreamState struct {
 	responseID          string
+	status              responses.ResponseStatus
 	conversationID      *string
 	createdAt           time.Time
 	mcpApprovalRequests map[string]*message.ToolApprovalRequestContent
@@ -1399,14 +1407,13 @@ func (r *responsesRequest) streamUpdate(ctx context.Context, state *responsesStr
 		RawRepresentation: update,
 	}
 	var resp *responses.Response
-	status := responses.ResponseStatusInProgress
 	switch event := update.AsAny().(type) {
 	case responses.ResponseCreatedEvent, responses.ResponseQueuedEvent, responses.ResponseInProgressEvent:
 		resp = &update.Response
-		status = resp.Status
+		state.status = resp.Status
 	case responses.ResponseCompletedEvent:
 		resp = &event.Response
-		status = responses.ResponseStatusCompleted
+		state.status = responses.ResponseStatusCompleted
 		u.FinishReason = responsesFinishReason(resp)
 		if state.anyFunctions && u.FinishReason == "stop" {
 			u.FinishReason = "tool_calls"
@@ -1416,11 +1423,11 @@ func (r *responsesRequest) streamUpdate(ctx context.Context, state *responsesStr
 		}
 	case responses.ResponseIncompleteEvent:
 		resp = &event.Response
-		status = responses.ResponseStatusIncomplete
+		state.status = responses.ResponseStatusIncomplete
 		u.FinishReason = responsesFinishReason(resp)
 	case responses.ResponseFailedEvent:
 		resp = &event.Response
-		status = responses.ResponseStatusFailed
+		state.status = responses.ResponseStatusFailed
 		if failure := responsesFailureContent(resp); failure != nil {
 			u.Contents = []message.Content{failure}
 		}
@@ -1601,7 +1608,7 @@ func (r *responsesRequest) streamUpdate(ctx context.Context, state *responsesStr
 		}
 	case responses.ResponseErrorEvent:
 		u.Contents = []message.Content{responsesErrorContent(event.Message, event.Code, event.Param)}
-		status = responses.ResponseStatusFailed
+		state.status = responses.ResponseStatusFailed
 	}
 
 	if resp != nil {
@@ -1611,7 +1618,11 @@ func (r *responsesRequest) streamUpdate(ctx context.Context, state *responsesStr
 		u.CreatedAt = time.Unix(int64(resp.CreatedAt), 0)
 		u.AdditionalProperties = responsesPopulateAdditionalProperties(resp)
 	}
-	u.ContinuationToken = createContinuationToken(u.ResponseID, update.SequenceNumber, status, background)
+	var sequenceNumber *int64
+	if background && update.JSON.SequenceNumber.Valid() {
+		sequenceNumber = new(update.SequenceNumber)
+	}
+	u.ContinuationToken = createContinuationToken(u.ResponseID, sequenceNumber, state.status, background)
 	if r.resumeID == "" {
 		state.responseID = cmp.Or(state.responseID, u.ResponseID)
 		u.ResponseID = cmp.Or(u.ResponseID, state.responseID)
@@ -1939,8 +1950,10 @@ func responsesPopulateAdditionalProperties(resp *responses.Response) map[string]
 	return props
 }
 
-func createContinuationToken(responseID string, sequenceNumber int64, status responses.ResponseStatus, isBackground bool) string {
-	if !isBackground || (status != responses.ResponseStatusQueued && status != responses.ResponseStatusInProgress) {
+func createContinuationToken(responseID string, sequenceNumber *int64, status responses.ResponseStatus, isBackground bool) string {
+	// A resumed stream can start with a positioned delta before it reports its status.
+	pending := status == responses.ResponseStatusQueued || status == responses.ResponseStatusInProgress || status == "" && sequenceNumber != nil
+	if !isBackground || !pending || strings.TrimSpace(responseID) == "" {
 		return ""
 	}
 	ct := continuationToken{
@@ -1953,5 +1966,5 @@ func createContinuationToken(responseID string, sequenceNumber int64, status res
 
 type continuationToken struct {
 	ResponseID     string `json:"response_id"`
-	SequenceNumber int64  `json:"sequence_number"`
+	SequenceNumber *int64 `json:"sequence_number,omitempty"`
 }

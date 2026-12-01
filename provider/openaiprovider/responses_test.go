@@ -7530,12 +7530,12 @@ func TestResponsesRetrievalIgnoresCreateOptions(t *testing.T) {
 					}
 					response := `{"id":"resp_pending","object":"response","status":"completed","output":[{"type":"message","id":"msg_done","role":"assistant","content":[{"type":"output_text","text":"done"}]}]` + tc.getFields + `}`
 					if stream {
-						wantAfter := "-1"
 						if tc.startPolling {
-							wantAfter = "0"
-						}
-						if got := r.URL.Query().Get("starting_after"); got != wantAfter {
-							t.Errorf("starting_after = %q, want %s", got, wantAfter)
+							if r.URL.Query().Has("starting_after") {
+								t.Error("streaming from a polling token sent a stream position")
+							}
+						} else if got := r.URL.Query().Get("starting_after"); got != "-1" {
+							t.Errorf("starting_after = %q, want -1", got)
 						}
 						w.Header().Set("Content-Type", "text/event-stream")
 						_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_done\",\"delta\":\"done\"}\n\n")
@@ -7678,6 +7678,90 @@ func testResponsesBackgroundPolling(t *testing.T, status string) {
 	}
 	if got := session.ServiceID(); got != "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8" {
 		t.Errorf("expected session ServiceID resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8, got %s", got)
+	}
+}
+
+func TestResponsesBackgroundResponses_OptionalStreamPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name, sequence, wantAfter string
+		poll                      bool
+	}{
+		{name: "event without a position"},
+		{name: "event zero", sequence: `,"sequence_number":0`, wantAfter: "0"},
+		{name: "poll after a positioned event", sequence: `,"sequence_number":9`, poll: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "resp_pending"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.in_progress\"%s,\"response\":{\"id\":%q,\"status\":\"in_progress\"}}\n\n", tc.sequence, id)
+					return
+				}
+				if r.Method != http.MethodGet || r.URL.Path != "/responses/"+id {
+					t.Errorf("unexpected retrieval: %s %s", r.Method, r.URL)
+				}
+				q := r.URL.Query()
+				if q.Get("stream") != "true" {
+					if !tc.poll || q.Has("starting_after") {
+						t.Errorf("unexpected poll: %s", r.URL)
+					}
+					writePendingResponse(w, id, 0)
+					return
+				}
+				if q.Has("starting_after") != (tc.wantAfter != "") || q.Get("starting_after") != tc.wantAfter {
+					t.Errorf("stream query = %s, want starting_after %q (empty means omitted)", r.URL.RawQuery, tc.wantAfter)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"sequence_number\":10,\"response\":{\"id\":%q,\"status\":\"completed\"}}\n\n", id)
+			}))
+			defer server.Close()
+
+			a, session := newTestResponsesClient(server, "test-model"), &agent.Session{}
+			token := startResponseContinuation(t, a, session, true)
+			if tc.poll {
+				response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token)).Collect()
+				if err != nil || response.ContinuationToken == "" {
+					t.Fatalf("expected a pending polling response, err = %v", err)
+				}
+				token = response.ContinuationToken
+			}
+			response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+			if err != nil || response.ID != id || response.ContinuationToken != "" {
+				t.Fatalf("expected completed response %s, err = %v", id, err)
+			}
+		})
+	}
+}
+
+func TestResponsesBackgroundResponses_ContinuationFollowsStreamStatus(t *testing.T) {
+	const output = `data: {"type":"response.output_text.delta","sequence_number":0,"item_id":"msg_1","delta":"early "}
+
+data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_done","status":"completed"}}
+
+data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_1","delta":"text"}
+
+data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_done","status":"completed"}}
+
+`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, output)
+	}))
+	defer server.Close()
+	a := newTestResponsesClient(server, "test-model")
+	var text strings.Builder
+	for update, err := range a.RunText(t.Context(), "start", agent.WithSession(&agent.Session{}), agent.AllowBackgroundResponses(true), agent.Stream(true)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if update.ContinuationToken != "" {
+			t.Errorf("got a continuation without a pending response (response ID %q)", update.ResponseID)
+		}
+		text.WriteString(update.String())
+	}
+	if got := text.String(); got != "early text" {
+		t.Errorf("streamed text = %q, want %q", got, "early text")
 	}
 }
 

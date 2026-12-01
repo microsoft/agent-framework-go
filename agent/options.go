@@ -176,8 +176,8 @@ func WithInstructions(instructions string) Option {
 //
 // When this property is set to true, streaming APIs may also start a background operation and begin streaming
 // response updates until the operation is completed. If the streaming connection is interrupted, the
-// continuation token obtained from the last update that has one should be supplied to a subsequent call to the same streaming API
-// to resume the stream from the point of interruption and continue receiving updates until the operation is completed.
+// continuation token obtained from the last update that has one can be supplied to a subsequent call to reconnect.
+// Providers that report stream positions resume after that update; others reconnect to the operation without an exact position.
 //
 // This property only takes effect if the implementation it's used with supports background responses.
 // If the implementation does not support background responses, this property will be ignored.
