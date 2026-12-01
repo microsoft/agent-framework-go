@@ -2653,26 +2653,21 @@ func TestAgent_Run_DoesNotMutateInputOptionBackingArray(t *testing.T) {
 }
 
 func TestAgent_Run_RejectsMessagesWithContinuationToken(t *testing.T) {
-	runCalled := false
-	responseBuilder := agenttest.NewResponseBuilder(
-		func(ctx context.Context, messages []*message.Message, opts ...agent.Option) {
-			runCalled = true
-		},
-	).AddText("response")
-
-	a := agenttest.New(responseBuilder.Build())
-
-	ctx := t.Context()
+	var runner agenttest.Runner
 	token := agenttest.NewContinuationToken(t, "token-123")
-	_, err := a.RunText(ctx, "test", agent.WithContinuationToken(token)).Collect()
+	a := agent.New(agent.ProviderConfig{
+		CreateSession: func(context.Context, *agent.Session, ...agent.Option) error {
+			t.Fatal("created a session for invalid resume arguments")
+			return nil
+		},
+		Run: runner.Run,
+	}, agent.Config{RunOptions: []agent.Option{agent.WithContinuationToken(token)}})
+	_, err := a.RunText(t.Context(), "test").Collect()
 	if err == nil {
 		t.Fatal("expected error when continuation token and messages are both provided")
 	}
 	if err.Error() != "messages are not allowed when continuing a background response using a continuation token" {
 		t.Fatalf("unexpected error: %v", err)
-	}
-	if runCalled {
-		t.Fatal("expected run function not to be called when validation fails")
 	}
 }
 
@@ -2684,7 +2679,8 @@ func TestAgent_Run_RejectsRawContinuationToken(t *testing.T) {
 	}
 	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{ID: "test-agent", Name: "test-agent"})
 
-	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken("raw-token")).Collect()
+	session := &agent.Session{}
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken("raw-token")).Collect()
 	if err == nil {
 		t.Fatal("expected error for raw continuation token")
 	}
@@ -2693,6 +2689,9 @@ func TestAgent_Run_RejectsRawContinuationToken(t *testing.T) {
 	}
 	if runCalled {
 		t.Fatal("expected run function not to be called")
+	}
+	if *session != (agent.Session{}) {
+		t.Fatal("invalid continuation initialized the supplied session")
 	}
 }
 

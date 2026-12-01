@@ -151,6 +151,10 @@ func WithSession(session *Session) Option {
 // [ResponseUpdate.ContinuationToken] to a later [Agent.Run]. A non-streamed
 // background response can be polled by passing [Response.ContinuationToken] to
 // a later Agent.Run with no input messages.
+//
+// Treat tokens as opaque. A streaming token may contain messages and earlier
+// updates. Avoid logging tokens; applications that accept them from clients
+// must verify that the caller is allowed to resume the operation.
 func WithContinuationToken(token string) Option {
 	return continuationTokenOpt(token)
 }
