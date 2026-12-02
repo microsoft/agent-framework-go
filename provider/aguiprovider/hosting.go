@@ -26,16 +26,20 @@ type HandlerConfig struct {
 	// Logger receives handler diagnostics. When nil, logs are discarded.
 	Logger *slog.Logger
 
-	// DisableLocalhostProtection disables only the Host check on loopback
-	// connections. Leave it false unless a trusted reverse proxy must preserve
-	// the public Host. Before enabling it, restrict backend access to the proxy
-	// and configure the proxy to reject Hosts outside an explicit allowlist.
+	// DisableLocalhostProtection disables automatic DNS rebinding protection.
+	// By default, requests arriving via a localhost address (127.0.0.1, [::1])
+	// that have a non-localhost Host header are rejected with 403 Forbidden.
+	// This protects against DNS rebinding attacks regardless of whether the
+	// server is listening on localhost specifically or on 0.0.0.0.
+	//
+	// Only disable this if you understand the security implications.
 	DisableLocalhostProtection bool
 }
 
-// NewJSONHTTPHandler accepts AG-UI POSTs with Content-Type application/json
-// (parameters allowed) and streams responses as Server-Sent Events.
-// It panics if hostedAgent is nil.
+// NewJSONHTTPHandler returns an [http.Handler] that exposes hostedAgent over
+// the AG-UI protocol. The handler accepts AG-UI POSTs requests with
+// Content-Type application/json and streams responses as AG-UI events over
+// Server-Sent Events (SSE).
 //
 // On loopback connections, Host must be localhost or a loopback IP by default.
 // See [HandlerConfig.DisableLocalhostProtection] for reverse proxies.
@@ -44,6 +48,8 @@ type HandlerConfig struct {
 // authorize agent and tool use, and allow only trusted hosts. The handler sets
 // no CORS headers. For cross-origin browser access, configure
 // [http.CrossOriginProtection] and CORS for the specific origins you trust.
+//
+// It panics if hostedAgent is nil.
 func NewJSONHTTPHandler(hostedAgent *agent.Agent, cfg HandlerConfig) http.Handler {
 	if hostedAgent == nil {
 		panic("agent is required")
@@ -66,7 +72,9 @@ func NewJSONHTTPHandler(hostedAgent *agent.Agent, cfg HandlerConfig) http.Handle
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if baseMediaType(r.Header.Get("Content-Type")) != "application/json" {
+		// Ensure the request has the correct Content-Type for JSON.
+		// Ignore the error from ParseMediaType, since we only care if it's "application/json".
+		if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mediaType != "application/json" {
 			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 			return
 		}
