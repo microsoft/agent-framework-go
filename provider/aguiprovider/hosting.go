@@ -130,14 +130,6 @@ func isLoopbackHost(authority string) bool {
 	return err == nil && ip.IsLoopback()
 }
 
-func baseMediaType(value string) string {
-	mediaType, _, err := mime.ParseMediaType(value)
-	if err != nil {
-		return ""
-	}
-	return mediaType
-}
-
 func decodeInput(r *http.Request) (*aguiTypes.RunAgentInput, error) {
 	if r == nil || r.Body == nil {
 		return nil, errors.New("request body is required")
