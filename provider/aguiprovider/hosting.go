@@ -73,8 +73,7 @@ func NewJSONHTTPHandler(hostedAgent *agent.Agent, cfg HandlerConfig) http.Handle
 			return
 		}
 		// Ensure the request has the correct Content-Type for JSON.
-		// Ignore the error from ParseMediaType, since we only care if it's "application/json".
-		if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mediaType != "application/json" {
+		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
 			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 			return
 		}
