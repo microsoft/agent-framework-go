@@ -6,9 +6,9 @@
 //
 // # Security
 //
-// Checkpoint storage is a trusted data source and part of the application's
-// trusted computing base. Keep built-in and custom stores private: authenticate
-// callers and restrict reads and writes to authorized users and services.
+// The application must enforce access controls for both built-in and custom
+// checkpoint stores. Authenticate callers and restrict reads and writes to
+// authorized users and services.
 //
 // Never restore a checkpoint if its source is untrusted or its contents may
 // have been tampered with. A tampered checkpoint can cause a workflow to take

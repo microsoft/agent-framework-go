@@ -32,12 +32,9 @@ func NewInMemoryManager() Manager {
 // A restored checkpoint contains executable workflow state, including queued
 // internal messages, outstanding requests, executor state, and tool-related state.
 //
-// JSON validation, session ID matching, checkpoint index membership, and
-// workflow topology compatibility are correctness checks. They do not
-// authenticate checkpoints or protect their integrity. See the package's
-// [Security] section.
-//
-// [Security]: https://pkg.go.dev/github.com/microsoft/agent-framework-go/workflow/checkpoint#hdr-Security
+// A checkpoint can pass validation even if it came from an untrusted source
+// or was tampered with. Only restore checkpoints from stores you trust.
+// See the Security section in the package overview.
 func NewJSONManager(store Store[json.RawMessage]) Manager {
 	if store == nil {
 		panic("checkpoint: store cannot be nil")
