@@ -19,9 +19,8 @@ import (
 //
 // Checkpoint IDs are identifiers, not credentials or authorization tokens.
 // Do not accept serialized checkpoints from clients. Instead, map authenticated
-// opaque handles to server-owned checkpoints. See the package's [Security] section.
-//
-// [Security]: https://pkg.go.dev/github.com/microsoft/agent-framework-go/workflow/checkpoint#hdr-Security
+// opaque handles to server-owned checkpoints. See the Security section in the
+// package overview.
 type Store[T any] interface {
 	// CreateCheckpoint persists a checkpoint and returns its identifying info.
 	// parent is the info of the preceding checkpoint, if any.

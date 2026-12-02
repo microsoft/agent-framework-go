@@ -25,15 +25,13 @@ var _ Store[json.RawMessage] = (*FileSystemJSONStore)(nil)
 // The caller must protect the root directory and its contents from untrusted
 // writers. The store is primarily for local development; use it in production
 // only when filesystem access controls enforce the application's trust
-// boundary. See the package's [Security] section.
+// boundary. See the Security section in the package overview.
 //
 // The store is intended for durable, process-exclusive checkpoint persistence.
 // Instances are not safe for concurrent use by multiple
 // goroutines without external synchronization. Call [FileSystemJSONStore.Close]
 // when the store is no longer needed to release file handles and the process
 // lock.
-//
-// [Security]: https://pkg.go.dev/github.com/microsoft/agent-framework-go/workflow/checkpoint#hdr-Security
 type FileSystemJSONStore struct {
 	root            *os.Root
 	indexFile       *os.File
