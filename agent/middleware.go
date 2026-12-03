@@ -59,7 +59,7 @@ func (m *middlewareSet) add(h Hooks) {
 		m.agent = append(m.agent, h.Agent)
 	}
 	if h.Provider != nil {
-		m.provider = append(m.provider, h.Provider)
+		m.provider = append(m.provider, checkedProviderHook(h.Provider))
 	}
 	if h.Function != nil {
 		m.function = append(m.function, h.Function)
@@ -183,6 +183,22 @@ func takeMiddleware(options []Option, agentOnly bool) (middlewareSet, []Option) 
 		rest = options
 	}
 	return m, rest
+}
+
+// Provider and function hooks are already installed when a provider hook runs.
+func checkedProviderHook(hook RunHook) RunHook {
+	return func(next RunFunc, ctx context.Context, messages []*message.Message, opts ...Option) iter.Seq2[*ResponseUpdate, error] {
+		checkedNext := func(ctx context.Context, messages []*message.Message, opts ...Option) iter.Seq2[*ResponseUpdate, error] {
+			m, opts := takeMiddleware(opts, false)
+			if len(m.agent) != 0 || len(m.provider) != 0 || len(m.function) != 0 {
+				return func(yield func(*ResponseUpdate, error) bool) {
+					yield(nil, errors.New("agent: cannot add middleware from a provider hook; register it at agent scope instead"))
+				}
+			}
+			return next(ctx, messages, opts...)
+		}
+		return hook(checkedNext, ctx, messages, opts...)
+	}
 }
 
 func (a *Agent) pipelineForRun(messages []*message.Message, options []Option) (RunFunc, []Option, error) {

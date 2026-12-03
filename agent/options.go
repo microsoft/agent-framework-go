@@ -149,6 +149,7 @@ func WithSession(session *Session) Option {
 // Within each category they run in order, inside
 // [Config.Middlewares] and outside context-provider contributions.
 // Middleware added after the run has started must not supply an agent hook.
+// A provider hook cannot add middleware to the current run.
 // Nil middleware and nil hooks are ignored.
 func WithMiddleware(m Middleware) Option {
 	return middlewareOpt{m}

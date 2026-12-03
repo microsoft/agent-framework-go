@@ -326,6 +326,56 @@ func TestContextProvider_Middleware_PanicsWithNilProvider(t *testing.T) {
 	_ = agent.ContextProviderMiddleware(provider)
 }
 
+func TestContextProviderMiddleware_ContributionScope(t *testing.T) {
+	var trace []string
+	provider := agent.CallMiddleware{Provider: anonymousMiddlewareTrace(&trace, "contributed")}
+	function := agent.CallMiddleware{Function: executionPortTraceMiddleware(&trace, "tool-before", "tool-after").Function}
+	for _, tc := range []struct {
+		name         string
+		contribution agent.CallMiddleware
+		agentScope   bool
+		wantErr      bool
+		wantTrace    []string
+	}{
+		{name: "provider hook at provider scope", contribution: provider, wantErr: true},
+		{name: "function hook at provider scope", contribution: function, wantErr: true},
+		{name: "empty hooks at provider scope", wantTrace: []string{"downstream-Pre", "downstream-Post", "stored"}},
+		{name: "provider hook at agent scope", contribution: provider, agentScope: true, wantTrace: []string{"downstream-Pre", "contributed-Pre", "contributed-Post", "downstream-Post", "stored"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trace = nil
+			hook := agent.ContextProviderMiddleware(agent.NewContextProvider(agent.ContextProviderConfig{
+				SourceID: "contributor",
+				Middleware: func(context.Context, agent.InvokingContext) ([]agent.CallMiddleware, error) {
+					return []agent.CallMiddleware{tc.contribution}, nil
+				},
+				Store: func(context.Context, agent.InvokedContext) error {
+					trace = append(trace, "stored")
+					return nil
+				},
+			}))
+			adapter := agent.Hooks{Provider: hook}
+			if tc.agentScope {
+				adapter = agent.Hooks{Agent: hook}
+			}
+			a := agent.New(agent.ProviderConfig{Run: executionPortRun("ok")}, agent.Config{
+				Middlewares: []agent.Middleware{adapter, agent.Hooks{Provider: anonymousMiddlewareTrace(&trace, "downstream")}},
+			})
+			_, err := a.RunText(t.Context(), "hello").Collect()
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "provider hook") {
+					t.Errorf("RunText error = %v, want a provider hook registration error", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(trace, tc.wantTrace) {
+				t.Errorf("trace = %v, want %v", trace, tc.wantTrace)
+			}
+		})
+	}
+}
+
 func TestContextProviderMiddleware_Run_ProviderOptionsEnrichTools(t *testing.T) {
 	baselineTool := stubTool{name: "baseline"}
 	providerTool := stubTool{name: "provider"}

@@ -237,6 +237,9 @@ func (p *defaultContextProvider) Invoked(ctx context.Context, invoked InvokedCon
 }
 
 // ContextProviderMiddleware returns a run hook that invokes p at the selected scope.
+// To contribute middleware, register p in [Config.ContextProviders] or use this
+// hook in [Hooks.Agent]. In [Hooks.Provider], p can enrich requests and observe
+// responses, but contributing a non-nil hook returns an error.
 func ContextProviderMiddleware(p ContextProvider) RunHook {
 	if p == nil {
 		panic("context provider is required")

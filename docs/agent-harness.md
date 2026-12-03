@@ -260,9 +260,11 @@ response, err := a.RunText(ctx, "Look it up", agent.WithMiddleware(tracer)).Coll
 
 Within each scope, earlier registrations wrap later ones: configured hooks run
 outermost, followed by hooks from run options, then hooks from context providers.
-Context providers can contribute provider and function hooks on both new and
-resumed runs. In a function hook, call `next(ctx)` to continue or return a
-result to handle the call yourself.
+Context providers in `Config.ContextProviders` can contribute provider and
+function hooks on both new and resumed runs. If you use `ContextProviderMiddleware`
+in `Hooks.Provider`, it can enrich requests and observe responses, but contributing
+hooks there returns an error. In a function hook, call `next(ctx)` to continue
+or return a result to handle the call yourself.
 
 When migrating, wrap callbacks from `Config.FunctionMiddlewares` in
 `agent.Hooks{Function: callback}`, change `next(ctx, invocation)` to `next(ctx)`,
