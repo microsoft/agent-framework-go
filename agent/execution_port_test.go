@@ -560,7 +560,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunAsync_SequentialProvider
 		},
 	})
 	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response")}, agent.Config{
-		Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(first), agent.ContextProviderMiddleware(second)},
+		Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(first)}, agent.Hooks{Agent: agent.ContextProviderMiddleware(second)}},
 	})
 	if _, err := a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a))).Collect(); err != nil {
 		t.Fatal(err)
@@ -571,7 +571,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunAsync_SequentialProvider
 func TestExecutionPort_MessageAIContextProviderAgent_RunAsync_OnSuccess_InvokedAsyncCalledOnAllProvidersAsync(t *testing.T) {
 	first, second := &executionPortContext{}, &executionPortContext{}
 	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response")}, agent.Config{
-		Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(first), agent.ContextProviderMiddleware(second)},
+		Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(first)}, agent.Hooks{Agent: agent.ContextProviderMiddleware(second)}},
 	})
 	if _, err := a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a))).Collect(); err != nil {
 		t.Fatal(err)
@@ -586,7 +586,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunAsync_OnSuccess_InvokedA
 func TestExecutionPort_MessageAIContextProviderAgent_RunAsync_OnSuccess_InvokedContextContainsResponseMessagesAsync(t *testing.T) {
 	p := &executionPortContext{}
 	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response text")}, agent.Config{
-		Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)},
+		Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(p)}},
 	})
 	if _, err := a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a))).Collect(); err != nil {
 		t.Fatal(err)
@@ -604,7 +604,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunStreamingAsync_SinglePro
 		captured = slices.Clone(messages)
 		return executionPortRun("Part1", "Part2")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(p)}}})
 	updates := executionPortConsume(t, a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a)), agent.Stream(true)))
 	if len(updates) != 2 {
 		t.Fatalf("updates = %d", len(updates))
@@ -615,7 +615,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunStreamingAsync_SinglePro
 func TestExecutionPort_MessageAIContextProviderAgent_RunStreamingAsync_OnSuccess_InvokedAsyncCalledAfterAllUpdatesAsync(t *testing.T) {
 	p := &executionPortContext{}
 	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response")}, agent.Config{
-		Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)},
+		Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(p)}},
 	})
 	updates := 0
 	for _, err := range a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a)), agent.Stream(true)) {
@@ -635,7 +635,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunStreamingAsync_OnSuccess
 func TestExecutionPort_MessageAIContextProviderAgent_RunStreamingAsync_OnSuccess_InvokedContextContainsAccumulatedResponseAsync(t *testing.T) {
 	p := &executionPortContext{}
 	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Hello ", "World")}, agent.Config{
-		Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)},
+		Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(p)}},
 	})
 	executionPortConsume(t, a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a)), agent.Stream(true)))
 	if len(p.invoked) != 1 {
@@ -650,7 +650,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunStreamingAsync_OnFailure
 		return func(yield func(*agent.ResponseUpdate, error) bool) { yield(nil, failure) }
 	}
 	p := &executionPortContext{}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(p)}}})
 	_, err := a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a)), agent.Stream(true)).Collect()
 	if !errors.Is(err, failure) || len(p.invoked) != 1 || p.invoked[0].Err != failure {
 		t.Fatalf("error = %v, completion = %#v", err, p.invoked)
@@ -666,7 +666,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_RunStreamingAsync_MultipleP
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
 	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
-		Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(first), agent.ContextProviderMiddleware(second)},
+		Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(first)}, agent.Hooks{Agent: agent.ContextProviderMiddleware(second)}},
 	})
 	executionPortConsume(t, a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a)), agent.Stream(true)))
 	executionPortMessages(t, captured, "Hello", "From provider 1", "From provider 2")
@@ -679,7 +679,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_UseExtension_CreatesWorking
 		captured = slices.Clone(messages)
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(p)}}})
 	if _, err := a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a))).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +695,7 @@ func TestExecutionPort_MessageAIContextProviderAgent_UseExtension_MultipleProvid
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
 	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
-		Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(first), agent.ContextProviderMiddleware(second)},
+		Middlewares: []agent.Middleware{agent.Hooks{Agent: agent.ContextProviderMiddleware(first)}, agent.Hooks{Agent: agent.ContextProviderMiddleware(second)}},
 	})
 	if _, err := a.RunText(t.Context(), "Hello", agent.WithSession(executionPortSession(t, a))).Collect(); err != nil {
 		t.Fatal(err)
@@ -710,7 +710,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_SingleProvid
 		captured = slices.Clone(messages)
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	if _, err := a.RunText(t.Context(), "Hello").Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -725,9 +725,9 @@ func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_MultipleProv
 		captured = slices.Clone(messages)
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{
-		agent.ContextProviderMiddleware(first), agent.ContextProviderMiddleware(second),
-	}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{
+		agent.Hooks{Provider: agent.ContextProviderMiddleware(first)}, agent.Hooks{Provider: agent.ContextProviderMiddleware(second)},
+	}})
 	if _, err := a.RunText(t.Context(), "Hello").Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_Provider_Enr
 		}
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	if _, err := a.RunText(t.Context(), "Hello").Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +759,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_Provider_Enr
 
 func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_OnSuccess_InvokedAsyncCalledAsync(t *testing.T) {
 	p := &executionPortContext{}
-	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response"), Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response")}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	if _, err := a.RunText(t.Context(), "Hello").Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -774,7 +774,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_OnFailure_In
 		return func(yield func(*agent.ResponseUpdate, error) bool) { yield(nil, failure) }
 	}
 	p := &executionPortContext{}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	_, err := a.RunText(t.Context(), "Hello").Collect()
 	if !errors.Is(err, failure) || len(p.invoked) != 1 || p.invoked[0].Err != failure {
 		t.Fatalf("error = %v, completion = %#v", err, p.invoked)
@@ -788,7 +788,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetStreamingResponseAsync_Sin
 		captured = slices.Clone(messages)
 		return executionPortRun("Part1", "Part2")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	updates := executionPortConsume(t, a.RunText(t.Context(), "Hello", agent.Stream(true)))
 	if len(updates) != 2 {
 		t.Fatalf("updates = %d", len(updates))
@@ -798,7 +798,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetStreamingResponseAsync_Sin
 
 func TestExecutionPort_AIContextProviderChatClient_GetStreamingResponseAsync_OnSuccess_InvokedAsyncCalledAsync(t *testing.T) {
 	p := &executionPortContext{}
-	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response"), Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response")}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	executionPortConsume(t, a.RunText(t.Context(), "Hello", agent.Stream(true)))
 	if len(p.invoked) != 1 || p.invoked[0].Err != nil {
 		t.Fatalf("completion = %#v", p.invoked)
@@ -812,7 +812,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_SharedOption
 		counts = append(counts, len(slices.Collect(agent.AllOptions(options, agent.WithTool))))
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	shared := []agent.Option{agent.WithTool(stubTool{name: "baseline"})}
 	for range 3 {
 		if _, err := a.RunText(t.Context(), "Hello", shared...).Collect(); err != nil {
@@ -826,7 +826,7 @@ func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_SharedOption
 
 func TestExecutionPort_AIContextProviderChatClient_GetResponseAsync_SharedOptions_OriginalToolsNotMutatedAsync(t *testing.T) {
 	p := executionPortProvider("context", nil, agent.WithTool(stubTool{name: "provider"}))
-	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response"), Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Response")}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	baseline := &stubTool{name: "baseline"}
 	shared := make([]agent.Option, 1, 4)
 	shared[0] = agent.WithTool(baseline)
@@ -849,7 +849,7 @@ func TestExecutionPort_AIContextProviderChatClient_UseExtension_CreatesWorkingPi
 		captured = slices.Clone(messages)
 		return executionPortRun("Response")(ctx, messages, options...)
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(p)}}, agent.Config{})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(p)}}})
 	if _, err := a.RunText(t.Context(), "Hello").Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -911,7 +911,7 @@ func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenMessagesProvide
 		return executionPortRun()(ctx, messages, options...)
 	}
 	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{})
-	_, err := a.RunText(t.Context(), "test message", agent.WithContinuationToken(agenttest.NewContinuationToken(t, "inner")), agent.Stream(true)).Collect()
+	_, err := a.RunText(t.Context(), "test message", agent.WithContinuationToken("inner"), agent.Stream(true)).Collect()
 	if err == nil || !strings.Contains(err.Error(), "messages are not allowed") || calls != 0 {
 		t.Fatalf("error = %v, provider calls = %d", err, calls)
 	}
@@ -929,53 +929,6 @@ func executionPortConversationRun(id string, parts ...string) agent.RunFunc {
 			}
 		}
 	}
-}
-
-func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenInputMessagesPresentInContinuationToken_ResumesStreamingAsync(t *testing.T) {
-	calls := 0
-	run := func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
-		calls++
-		return executionPortConversationRun("conversation-id", "continuation")(ctx, messages, options...)
-	}
-	a := agent.New(agent.ProviderConfig{Run: pausableRun(run)}, agent.Config{})
-	session := executionPortSession(t, a)
-	session.SetServiceID("conversation-id")
-	token := pauseRun(t, a, session, []*message.Message{message.NewText("previous message")}, &agent.ResponseUpdate{ContinuationToken: "inner"})
-	updates := executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)))
-	if calls != 1 || len(updates) != 1 {
-		t.Fatalf("provider calls = %d, updates = %d", calls, len(updates))
-	}
-}
-
-func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenResponseUpdatesPresentInContinuationToken_ResumesStreamingAsync(t *testing.T) {
-	calls := 0
-	run := func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
-		calls++
-		return executionPortConversationRun("conversation-id", "continuation")(ctx, messages, options...)
-	}
-	a := agent.New(agent.ProviderConfig{Run: pausableRun(run)}, agent.Config{})
-	session := executionPortSession(t, a)
-	session.SetServiceID("conversation-id")
-	previous := executionPortUpdate("previous update")
-	previous.ContinuationToken = "inner"
-	token := pauseRun(t, a, session, nil, previous)
-	updates := executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)))
-	if calls != 1 || len(updates) != 1 {
-		t.Fatalf("provider calls = %d, updates = %d", calls, len(updates))
-	}
-}
-
-func TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenResumingStreaming_UsesInputMessagesFromInitialRunForContextProviderAndChatHistoryProviderAsync(t *testing.T) {
-	history, p := &executionPortHistory{}, &executionPortContext{}
-	a := agent.New(agent.ProviderConfig{Run: pausableRun(executionPortRun())}, agent.Config{HistoryProvider: history, ContextProviders: []agent.ContextProvider{p}})
-	session := executionPortSession(t, a)
-	token := pauseRun(t, a, session, []*message.Message{message.NewText("Tell me a story")}, &agent.ResponseUpdate{ContinuationToken: "inner"})
-	executionPortConsume(t, a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)))
-	if len(history.invoked) != 1 || len(p.invoked) != 1 {
-		t.Fatalf("history/context completions = %d/%d", len(history.invoked), len(p.invoked))
-	}
-	executionPortMessages(t, history.invoked[0].RequestMessages, "Tell me a story")
-	executionPortMessages(t, p.invoked[0].RequestMessages, "Tell me a story")
 }
 
 func TestExecutionPort_ChatHistoryManagement_RunAsync_Throws_WhenSpecifyingTwoDifferentConversationIdsAsync(t *testing.T) {
@@ -1181,7 +1134,7 @@ func executionPortNewWeather(t *testing.T, cfg agent.Config, approval bool, serv
 			yield(update, nil)
 		}
 	}
-	w.agent = agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, cfg)
+	w.agent = agent.New(agent.ProviderConfig{Run: run, RunLoop: toolautocall.New(toolautocall.Config{})}, cfg)
 	w.session = executionPortSession(t, w.agent)
 	return w
 }
@@ -1377,7 +1330,6 @@ func executionPortAssertUsage(t *testing.T, got message.UsageDetails, input, out
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunAsync_IncludesInjectedMessages_WhenEnqueuedBeforeCallAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	history := &executionPortHistory{}
 	var captured []*message.Message
 	run := func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -1385,10 +1337,10 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_IncludesInjectedMessa
 		return executionPortRun("response")(ctx, messages, options...)
 	}
 	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
-		MessageInjector: injector, HistoryProvider: history, RequirePerServiceCallHistoryPersistence: true,
+		EnableMessageInjection: true, HistoryProvider: history, RequirePerServiceCallHistoryPersistence: true,
 	})
 	session := executionPortSession(t, a)
-	if err := injector.EnqueueMessages(session, message.NewText("injected message")); err != nil {
+	if err := session.EnqueueMessages(message.NewText("injected message")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.RunText(t.Context(), "original", agent.WithSession(session)).Collect(); err != nil {
@@ -1398,20 +1350,19 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_IncludesInjectedMessa
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_WhenNoActionableFCCButPendingMessagesAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	var session *agent.Session
 	calls := 0
 	run := func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		calls++
 		if calls == 1 {
-			if err := injector.EnqueueMessages(session, message.NewText("injected during first call")); err != nil {
+			if err := session.EnqueueMessages(message.NewText("injected during first call")); err != nil {
 				t.Fatal(err)
 			}
 		}
 		return executionPortRun(fmt.Sprintf("response %d", calls))(ctx, messages, options...)
 	}
 	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
-		MessageInjector: injector, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true,
+		EnableMessageInjection: true, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true,
 	})
 	session = executionPortSession(t, a)
 	if _, err := a.RunText(t.Context(), "original", agent.WithSession(session)).Collect(); err != nil {
@@ -1423,13 +1374,12 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_WhenN
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunAsync_DoesNotLoopInternally_WhenActionableFCCPresentAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	var session *agent.Session
 	calls := 0
 	run := func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		calls++
 		if calls == 1 {
-			if err := injector.EnqueueMessages(session, message.NewText("injected")); err != nil {
+			if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 				t.Fatal(err)
 			}
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
@@ -1441,8 +1391,8 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_DoesNotLoopInternally
 		return executionPortRun("final")(ctx, messages, options...)
 	}
 	fn := functool.MustNew(functool.Config{Name: "myTool", Description: "A test tool"}, func(context.Context, struct{}) (string, error) { return "tool result", nil })
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-		MessageInjector: injector, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true,
+	a := agent.New(agent.ProviderConfig{Run: run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+		EnableMessageInjection: true, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true,
 		Tools: []tool.Tool{fn},
 	})
 	session = executionPortSession(t, a)
@@ -1455,7 +1405,6 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_DoesNotLoopInternally
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunAsync_ActionableFCCOnLaterIteration_AggregatesUsageAcrossInjectedLoopExitAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	var session *agent.Session
 	calls := 0
 	run := func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -1465,7 +1414,7 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_ActionableFCCOnLaterI
 			update.MessageID = fmt.Sprint(calls)
 			switch calls {
 			case 1:
-				if err := injector.EnqueueMessages(session, message.NewText("injected")); err != nil {
+				if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 					t.Fatal(err)
 				}
 				update.Contents = []message.Content{&message.TextContent{Text: "queued"}}
@@ -1477,8 +1426,8 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_ActionableFCCOnLaterI
 		}
 	}
 	fn := functool.MustNew(functool.Config{Name: "myTool", Description: "A test tool"}, func(context.Context, struct{}) (string, error) { return "tool result", nil })
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-		MessageInjector: injector, RequirePerServiceCallHistoryPersistence: true, Tools: []tool.Tool{fn},
+	a := agent.New(agent.ProviderConfig{Run: run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+		EnableMessageInjection: true, RequirePerServiceCallHistoryPersistence: true, Tools: []tool.Tool{fn},
 	})
 	session = executionPortSession(t, a)
 	response, err := a.RunText(t.Context(), "original", agent.WithSession(session)).Collect()
@@ -1492,13 +1441,12 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_ActionableFCCOnLaterI
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_WhenOnlyInformationalOnlyFCCAndPendingMessagesAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	var session *agent.Session
 	calls := 0
 	run := func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		calls++
 		if calls == 1 {
-			if err := injector.EnqueueMessages(session, message.NewText("injected")); err != nil {
+			if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 				t.Fatal(err)
 			}
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
@@ -1510,7 +1458,7 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_WhenO
 		return executionPortRun("final")(ctx, messages, options...)
 	}
 	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
-		MessageInjector: injector, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true,
+		EnableMessageInjection: true, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true,
 	})
 	session = executionPortSession(t, a)
 	if _, err := a.RunText(t.Context(), "original", agent.WithSession(session)).Collect(); err != nil {
@@ -1522,13 +1470,12 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_WhenO
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunAsync_DeliversInjectedMessages_AfterSessionSerializationRoundTripAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	var session *agent.Session
 	secondRun := false
 	var captured []*message.Message
 	run := func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		if !secondRun {
-			if err := injector.EnqueueMessages(session, message.NewText("injected before serialization")); err != nil {
+			if err := session.EnqueueMessages(message.NewText("injected before serialization")); err != nil {
 				t.Fatal(err)
 			}
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
@@ -1541,8 +1488,8 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_DeliversInjectedMessa
 		return executionPortRun("final response")(ctx, messages, options...)
 	}
 	fn := functool.MustNew(functool.Config{Name: "myTool", Description: "A test tool"}, func(context.Context, struct{}) (string, error) { return "tool result", nil })
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-		MessageInjector: injector, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true, Tools: []tool.Tool{fn},
+	a := agent.New(agent.ProviderConfig{Run: run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+		EnableMessageInjection: true, HistoryProvider: &executionPortHistory{}, RequirePerServiceCallHistoryPersistence: true, Tools: []tool.Tool{fn},
 	})
 	session = executionPortSession(t, a)
 	if _, err := a.RunText(t.Context(), "first run message", agent.WithSession(session)).Collect(); err != nil {
@@ -1567,14 +1514,13 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_DeliversInjectedMessa
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_AggregatesUsageAcrossIterationsAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	var session *agent.Session
 	calls := 0
 	run := func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			calls++
 			if calls < 3 {
-				if err := injector.EnqueueMessages(session, message.NewText(fmt.Sprintf("injected %d", calls))); err != nil {
+				if err := session.EnqueueMessages(message.NewText(fmt.Sprintf("injected %d", calls))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1583,7 +1529,7 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_Aggre
 			yield(update, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{MessageInjector: injector})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{EnableMessageInjection: true})
 	session = executionPortSession(t, a)
 	response, err := a.RunText(t.Context(), "original", agent.WithSession(session)).Collect()
 	if err != nil {
@@ -1596,14 +1542,13 @@ func TestExecutionPort_MessageInjectingChatClient_RunAsync_LoopsInternally_Aggre
 }
 
 func TestExecutionPort_MessageInjectingChatClient_RunStreamingAsync_LoopsInternally_SurfacesUsageFromEveryIterationAsync(t *testing.T) {
-	injector := &agent.MessageInjector{}
 	var session *agent.Session
 	calls := 0
 	run := func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			calls++
 			if calls < 3 {
-				if err := injector.EnqueueMessages(session, message.NewText(fmt.Sprintf("injected %d", calls))); err != nil {
+				if err := session.EnqueueMessages(message.NewText(fmt.Sprintf("injected %d", calls))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1613,7 +1558,7 @@ func TestExecutionPort_MessageInjectingChatClient_RunStreamingAsync_LoopsInterna
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.UsageContent{Details: executionPortUsage(calls)}}}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{MessageInjector: injector})
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{EnableMessageInjection: true})
 	session = executionPortSession(t, a)
 	var response agent.Response
 	for update, err := range a.RunText(t.Context(), "original", agent.WithSession(session), agent.Stream(true)) {
@@ -1681,7 +1626,7 @@ func TestExecutionPort_PerServiceCallHistory_RunAsync_PersistsPerServiceCall_Dur
 	history := &executionPortHistory{}
 	fn := functool.MustNew(functool.Config{Name: "myTool", Description: "A test tool"}, func(context.Context, struct{}) (string, error) { return "tool result", nil })
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().AddFunctionCall("call1", "myTool", "{}").NewTurn().AddText("final response").Build()}
-	a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
 		HistoryProvider: history, RequirePerServiceCallHistoryPersistence: true, Tools: []tool.Tool{fn},
 	})
 	if _, err := a.RunText(t.Context(), "test", agent.WithSession(executionPortSession(t, a))).Collect(); err != nil {
@@ -1761,7 +1706,7 @@ func TestExecutionPort_PerServiceCallHistory_RunAsync_DeduplicatesRequestMessage
 	fn := functool.MustNew(functool.Config{Name: "myTool", Description: "A test tool"}, func(context.Context, struct{}) (string, error) { return "tool result", nil })
 	failure := errors.New("Service failure on second call")
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().AddFunctionCall("call1", "myTool", "{}").NewTurn().AddError(failure).Build()}
-	a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
 		HistoryProvider: history, RequirePerServiceCallHistoryPersistence: true, Tools: []tool.Tool{fn},
 	})
 	if _, err := a.RunText(t.Context(), "test", agent.WithSession(executionPortSession(t, a))).Collect(); !errors.Is(err, failure) {
@@ -2058,15 +2003,15 @@ func executionPortFunctionCalls(calls ...*message.FunctionCallContent) agent.Run
 	}
 }
 
-func executionPortTraceMiddleware(trace *[]string, before, after string) agent.FunctionInvocationMiddleware {
-	return func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+func executionPortTraceMiddleware(trace *[]string, before, after string) agent.Hooks {
+	return agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 		*trace = append(*trace, before)
-		result, err := next(ctx, in)
+		result, err := next(ctx)
 		if err == nil {
 			*trace = append(*trace, after)
 		}
 		return result, err
-	}
+	}}
 }
 
 func executionPortTraceOrder(t *testing.T, trace []string, want ...string) {
@@ -2088,10 +2033,10 @@ func TestExecutionPort_FunctionInvocation_RunAsync_WithFunctionCall_NoOptions_In
 		return "Function result", nil
 	})
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}, agent.Config{
-		Tools: []tool.Tool{fn}, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")},
+		Tools: []tool.Tool{fn}, Middlewares: []agent.Middleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")},
 	})
 	if _, err := a.RunText(t.Context(), "Test message").Collect(); err != nil {
 		t.Fatal(err)
@@ -2106,10 +2051,10 @@ func TestExecutionPort_FunctionInvocation_RunAsync_WithFunctionCall_AgentRunOpti
 		return "Function result", nil
 	})
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}, agent.Config{
-		Tools: []tool.Tool{fn}, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")},
+		Tools: []tool.Tool{fn}, Middlewares: []agent.Middleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")},
 	})
 	options := []agent.Option{}
 	if _, err := a.RunText(t.Context(), "Test message", options...).Collect(); err != nil {
@@ -2125,9 +2070,9 @@ func TestExecutionPort_FunctionInvocation_RunAsync_WithFunctionCall_InvokesMiddl
 		return "Function result", nil
 	})
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")}})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -2144,20 +2089,21 @@ func TestExecutionPort_FunctionInvocation_RunAsync_WithMultipleFunctionCalls_Inv
 		trace = append(trace, "Function2-Executed")
 		return "Function2 result", nil
 	})
-	middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+	middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 		trace = append(trace, "Middleware-Pre-"+in.Function.Name())
-		result, err := next(ctx, in)
+		result, err := next(ctx)
 		if err == nil {
 			trace = append(trace, "Middleware-Post-"+in.Function.Name())
 		}
 		return result, err
-	})
+	}}
+
 	a := agent.New(agent.ProviderConfig{
 		Run: executionPortFunctionCalls(
 			&message.FunctionCallContent{CallID: "call_1", Name: "Function1", Arguments: "{}"},
 			&message.FunctionCallContent{CallID: "call_2", Name: "Function2", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}})
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{middleware}})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(first), agent.WithTool(second)).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -2175,15 +2121,16 @@ func TestExecutionPort_FunctionInvocation_RunAsync_MiddlewareContext_ContainsCor
 	})
 	var captured *agent.FunctionInvocationContext
 	var capturedAgent *agent.Agent
-	middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+	middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 		captured = in
 		capturedAgent, _ = agent.AgentFromContext(ctx)
-		return next(ctx, in)
-	})
+		return next(ctx)
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: `{"param":"value"}`}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: `{"param":"value"}`}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{middleware}})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -2196,9 +2143,9 @@ func TestExecutionPort_FunctionInvocation_AIAgentBuilder_Use_FunctionInvocationM
 	var trace []string
 	fn := functool.MustNew(functool.Config{Name: "TestFunction"}, func(context.Context, struct{}) (string, error) { return "test result", nil })
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")}})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -2212,18 +2159,20 @@ func TestExecutionPort_FunctionInvocation_AIAgentBuilder_Use_FunctionInvocationM
 func TestExecutionPort_FunctionInvocation_AIAgentBuilder_Use_MultipleFunctionMiddleware_BothExecuteAsync(t *testing.T) {
 	first, second := false, false
 	fn := functool.MustNew(functool.Config{Name: "TestFunction"}, func(context.Context, struct{}) (string, error) { return "test result", nil })
-	m1 := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+	m1 := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 		first = true
-		return next(ctx, in)
-	})
-	m2 := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+		return next(ctx)
+	}}
+
+	m2 := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 		second = true
-		return next(ctx, in)
-	})
+		return next(ctx)
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{m1, m2}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{m1, m2}})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -2236,18 +2185,19 @@ func TestExecutionPort_FunctionInvocation_RunAsync_FunctionThrowsException_Middl
 	failure := errors.New("Function error")
 	fn := functool.MustNew(functool.Config{Name: "TestFunction", Description: "A test function"}, func(context.Context, struct{}) (string, error) { return "", failure })
 	handled := false
-	middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
-		result, err := next(ctx, in)
+	middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+		result, err := next(ctx)
 		if errors.Is(err, failure) {
 			handled = true
 			return "Error handled by middleware", nil
 		}
 		return result, err
-	})
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{middleware}})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -2258,16 +2208,17 @@ func TestExecutionPort_FunctionInvocation_RunAsync_FunctionThrowsException_Middl
 
 func TestExecutionPort_FunctionInvocation_RunAsync_MiddlewareModifiesResult_ModifiedResultUsedAsync(t *testing.T) {
 	fn := functool.MustNew(functool.Config{Name: "TestFunction", Description: "A test function"}, func(context.Context, struct{}) (string, error) { return "Original result", nil })
-	middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
-		if _, err := next(ctx, in); err != nil {
+	middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+		if _, err := next(ctx); err != nil {
 			return nil, err
 		}
 		return "Modified by middleware", nil
-	})
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{middleware}})
 	response, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect()
 	if err != nil {
 		t.Fatal(err)
@@ -2291,8 +2242,8 @@ func TestExecutionPort_FunctionInvocation_RunAsync_MultipleFunctionMiddleware_Ex
 		return "Function result", nil
 	})
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().AddFunctionCall("call_123", "TestFunction", "{}").NewTurn().AddText("Final response").Build()}
-	a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-		FunctionMiddlewares: []agent.FunctionInvocationMiddleware{
+	a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+		Middlewares: []agent.Middleware{
 			executionPortTraceMiddleware(&trace, "First-Pre", "First-Post"),
 			executionPortTraceMiddleware(&trace, "Second-Pre", "Second-Post"),
 		},
@@ -2312,7 +2263,7 @@ func TestExecutionPort_FunctionInvocation_RunAsync_FunctionMiddlewareWithRunning
 		trace = append(trace, "Function-Executed")
 		return "Function result", nil
 	})
-	running := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	running := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			trace = append(trace, "Running-Pre")
 			for update, err := range next(ctx, messages, options...) {
@@ -2322,13 +2273,13 @@ func TestExecutionPort_FunctionInvocation_RunAsync_FunctionMiddlewareWithRunning
 			}
 			trace = append(trace, "Running-Post")
 		}
-	})
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}, agent.Config{
-		Middlewares:         []agent.Middleware{running},
-		FunctionMiddlewares: []agent.FunctionInvocationMiddleware{executionPortTraceMiddleware(&trace, "Function-Pre", "Function-Post")},
+		Middlewares: []agent.Middleware{running, executionPortTraceMiddleware(&trace, "Function-Pre", "Function-Post")},
 	})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect(); err != nil {
 		t.Fatal(err)
@@ -2356,8 +2307,8 @@ func TestExecutionPort_FunctionInvocation_RunStreamingAsync_WithFunctionCall_Inv
 			yield(executionPortUpdate("Streaming response"), nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-		FunctionMiddlewares: []agent.FunctionInvocationMiddleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")},
+	a := agent.New(agent.ProviderConfig{Run: run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+		Middlewares: []agent.Middleware{executionPortTraceMiddleware(&trace, "Middleware-Pre", "Middleware-Post")},
 	})
 	updates := executionPortConsume(t, a.RunText(t.Context(), "Test message", agent.WithTool(fn), agent.Stream(true)))
 	if len(updates) == 0 {
@@ -2368,12 +2319,13 @@ func TestExecutionPort_FunctionInvocation_RunStreamingAsync_WithFunctionCall_Inv
 
 func TestExecutionPort_FunctionInvocation_RunAsync_NoFunctionCalls_MiddlewareNotInvokedAsync(t *testing.T) {
 	invoked := false
-	middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+	middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 		invoked = true
-		return next(ctx, in)
-	})
-	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Regular response"), Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-		FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware},
+		return next(ctx)
+	}}
+
+	a := agent.New(agent.ProviderConfig{Run: executionPortRun("Regular response"), RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+		Middlewares: []agent.Middleware{middleware},
 	})
 	if _, err := a.RunText(t.Context(), "Test message").Collect(); err != nil {
 		t.Fatal(err)
@@ -2388,14 +2340,15 @@ func TestExecutionPort_FunctionInvocation_RunAsync_CancellationToken_PropagatedT
 	defer cancel()
 	var captured context.Context
 	fn := functool.MustNew(functool.Config{Name: "TestFunction", Description: "A test function"}, func(context.Context, struct{}) (string, error) { return "Function result", nil })
-	middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+	middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 		captured = ctx
-		return next(ctx, in)
-	})
+		return next(ctx)
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{middleware}})
 	if _, err := a.RunText(expected, "Test message", agent.WithTool(fn)).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -2410,13 +2363,14 @@ func TestExecutionPort_FunctionInvocation_RunAsync_MiddlewareDoesNotCallNext_Fun
 		executed = true
 		return "Function result", nil
 	})
-	middleware := agent.FunctionInvocationMiddleware(func(func(context.Context, *agent.FunctionInvocationContext) (any, error), context.Context, *agent.FunctionInvocationContext) (any, error) {
+	middleware := agent.Hooks{Function: func(func(context.Context) (any, error), context.Context, *agent.FunctionInvocationContext) (any, error) {
 		return "Blocked by middleware", nil
-	})
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{middleware}})
 	response, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect()
 	if err != nil {
 		t.Fatal(err)
@@ -2443,12 +2397,13 @@ func TestExecutionPort_FunctionInvocation_RunAsync_NestedAgent_IsolatesFunctionM
 				innerRunner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(context.Context, []*message.Message, ...agent.Option) { innerCalls++ }).
 					AddFunctionCall("inner", "InnerFunction", "{}").
 					NewTurn(func(context.Context, []*message.Message, ...agent.Option) { innerCalls++ }).AddText("Inner complete").Build()}
-				innerMiddleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+				innerMiddleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 					innerInvocations = append(innerInvocations, in.Function.Name())
-					return next(ctx, in)
-				})
-				inner := agent.New(agent.ProviderConfig{Run: innerRunner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-					Tools: []tool.Tool{innerFn}, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{innerMiddleware},
+					return next(ctx)
+				}}
+
+				inner := agent.New(agent.ProviderConfig{Run: innerRunner.Run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+					Tools: []tool.Tool{innerFn}, Middlewares: []agent.Middleware{innerMiddleware},
 				})
 				outerFn := functool.MustNew(functool.Config{Name: "OuterFunction"}, func(ctx context.Context, _ struct{}) (string, error) {
 					response, err := inner.RunText(ctx, "Run the inner function", agent.Stream(nestedStreaming)).Collect()
@@ -2461,12 +2416,13 @@ func TestExecutionPort_FunctionInvocation_RunAsync_NestedAgent_IsolatesFunctionM
 				outerRunner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(context.Context, []*message.Message, ...agent.Option) { outerCalls++ }).
 					AddFunctionCall("outer", "OuterFunction", "{}").
 					NewTurn(func(context.Context, []*message.Message, ...agent.Option) { outerCalls++ }).AddText("Outer complete").Build()}
-				outerMiddleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+				outerMiddleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
 					outerInvocations = append(outerInvocations, in.Function.Name())
-					return next(ctx, in)
-				})
-				outer := agent.New(agent.ProviderConfig{Run: outerRunner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}}, agent.Config{
-					Tools: []tool.Tool{outerFn}, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{outerMiddleware},
+					return next(ctx)
+				}}
+
+				outer := agent.New(agent.ProviderConfig{Run: outerRunner.Run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{
+					Tools: []tool.Tool{outerFn}, Middlewares: []agent.Middleware{outerMiddleware},
 				})
 				response, err := outer.RunText(t.Context(), "Run the outer function", agent.Stream(streaming)).Collect()
 				if err != nil {
@@ -2546,13 +2502,14 @@ func TestExecutionPort_FunctionInvocation_RunAsync_MiddlewareThrowsPreInvocation
 	fn := functool.MustNew(functool.Config{Name: "TestFunction", Description: "A test function"}, func(context.Context, struct{}) (string, error) {
 		return "Function result", nil
 	})
-	middleware := agent.FunctionInvocationMiddleware(func(func(context.Context, *agent.FunctionInvocationContext) (any, error), context.Context, *agent.FunctionInvocationContext) (any, error) {
+	middleware := agent.Hooks{Function: func(func(context.Context) (any, error), context.Context, *agent.FunctionInvocationContext) (any, error) {
 		return nil, failure
-	})
+	}}
+
 	a := agent.New(agent.ProviderConfig{
-		Run:         executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-	}, agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}})
+		Run:     executionPortFunctionCalls(&message.FunctionCallContent{CallID: "call_123", Name: "TestFunction", Arguments: "{}"}),
+		RunLoop: toolautocall.New(toolautocall.Config{}),
+	}, agent.Config{Middlewares: []agent.Middleware{middleware}})
 	if _, err := a.RunText(t.Context(), "Test message", agent.WithTool(fn)).Collect(); err != failure {
 		t.Fatalf("error = %v, want the original middleware error %v", err, failure)
 	}

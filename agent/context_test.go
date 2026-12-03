@@ -337,7 +337,7 @@ func TestContextProviderMiddleware_Run_ProviderOptionsEnrichTools(t *testing.T) 
 		},
 	})
 
-	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider).Run(
+	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider)(
 		func(_ context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			capturedTools = slices.Collect(agent.AllOptions(opts, agent.WithTool))
 			return contextProviderMiddlewareSingleUpdate("ok")
@@ -380,7 +380,7 @@ func TestContextProviderMiddleware_Run_PassesReadOnlySlicesWithoutCloning(t *tes
 		},
 	}
 
-	if _, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider).Run(
+	if _, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider)(
 		func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return contextProviderMiddlewareSingleUpdate("ok")
 		},
@@ -406,7 +406,7 @@ func TestContextProviderMiddleware_Run_SharedOptions_ProviderToolsDoNotAccumulat
 	}
 
 	for range 3 {
-		_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider).Run(
+		_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider)(
 			func(_ context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 				toolCounts = append(toolCounts, len(slices.Collect(agent.AllOptions(opts, agent.WithTool))))
 				return contextProviderMiddlewareSingleUpdate("ok")
@@ -438,7 +438,7 @@ func TestContextProviderMiddleware_Run_SharedOptions_OriginalToolsNotMutated(t *
 		agent.WithTool(baselineTool),
 	}
 
-	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider).Run(
+	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider)(
 		func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return contextProviderMiddlewareSingleUpdate("ok")
 		},
@@ -474,7 +474,7 @@ func TestContextProviderMiddleware_Run_PassesResponseMessagesWithServiceManagedS
 		},
 	})
 
-	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider).Run(
+	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider)(
 		func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return contextProviderMiddlewareSingleUpdate("ok")
 		},
@@ -501,7 +501,7 @@ func TestContextProviderMiddleware_Run_SkipsDefaultStoreOnRunError(t *testing.T)
 		},
 	})
 
-	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider).Run(
+	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider)(
 		func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
 				yield(nil, expected)
@@ -532,7 +532,7 @@ func TestContextProviderMiddleware_Run_PassesRunErrorToCustomProvider(t *testing
 		},
 	}
 
-	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider).Run(
+	_, err := collectContextProviderMiddlewareResponse(agent.ContextProviderMiddleware(provider)(
 		func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
 				yield(nil, expected)
@@ -560,7 +560,7 @@ func TestContextProviderMiddleware_Run_SuppressesInvokedErrorAfterConsumerStop(t
 		},
 	}
 
-	seq := agent.ContextProviderMiddleware(provider).Run(
+	seq := agent.ContextProviderMiddleware(provider)(
 		func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
 				if !yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: "one"}}}, nil) {

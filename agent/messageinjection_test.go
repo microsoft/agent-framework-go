@@ -24,20 +24,15 @@ func TestMessageInjection_OnlyEnabledWhenConfigured(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("enabled=%t/stream=%t", enabled, stream), func(t *testing.T) {
-				injection := &agent.MessageInjector{}
 				session := &agent.Session{}
-				if err := injection.EnqueueMessages(session, message.NewText("queued")); err != nil {
+				if err := session.EnqueueMessages(message.NewText("queued")); err != nil {
 					t.Fatal(err)
 				}
 				var captured []*message.Message
 				runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
 					captured = slices.Clone(messages)
 				}).AddText("done").Build()}
-				var configured *agent.MessageInjector
-				if enabled {
-					configured = injection
-				}
-				a := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, nil, configured)
+				a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{EnableMessageInjection: enabled})
 				if _, err := a.RunText(t.Context(), "original", agent.WithSession(session), agent.Stream(stream)).Collect(); err != nil {
 					t.Fatal(err)
 				}
@@ -51,7 +46,7 @@ func TestMessageInjection_OnlyEnabledWhenConfigured(t *testing.T) {
 				if got := messageTexts(captured); !slices.Equal(got, wantMessages) {
 					t.Errorf("provider messages = %v, want %v", got, wantMessages)
 				}
-				pending, err := injection.PendingMessages(session)
+				pending, err := session.PendingMessages()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -68,12 +63,11 @@ func TestMessageInjection_IncludesMessagesQueuedBeforeRun(t *testing.T) {
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
 		captured = slices.Clone(messages)
 	}).AddText("response").Build()}
-	injection := &agent.MessageInjector{}
 	a := agent.New(agent.ProviderConfig{
-		Run:         runner.Run,
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		Run:     runner.Run,
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}, agent.Config{
-		MessageInjector:                         injection,
+		EnableMessageInjection:                  true,
 		HistoryProvider:                         agent.NewHistoryProvider(agent.HistoryProviderConfig{SourceID: "test"}),
 		RequirePerServiceCallHistoryPersistence: true,
 	})
@@ -81,7 +75,7 @@ func TestMessageInjection_IncludesMessagesQueuedBeforeRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := injection.EnqueueMessages(session, message.NewText("injected message")); err != nil {
+	if err := session.EnqueueMessages(message.NewText("injected message")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -116,7 +110,6 @@ func TestMessageInjection_UpdatesConversationIDBetweenProviderCalls(t *testing.T
 		}
 		for _, stream := range streams {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-				injection := &agent.MessageInjector{}
 				session := &agent.Session{}
 				session.SetServiceID(tc.initialSessionID)
 				var calls int
@@ -144,7 +137,7 @@ func TestMessageInjection_UpdatesConversationIDBetweenProviderCalls(t *testing.T
 						responseID := tc.responseIDs[calls]
 						calls++
 						if calls < len(tc.wantIDs) {
-							if err := injection.EnqueueMessages(session, message.NewText(fmt.Sprintf("injected-%d", calls))); err != nil {
+							if err := session.EnqueueMessages(message.NewText(fmt.Sprintf("injected-%d", calls))); err != nil {
 								t.Fatal(err)
 							}
 						}
@@ -160,7 +153,7 @@ func TestMessageInjection_UpdatesConversationIDBetweenProviderCalls(t *testing.T
 						}, nil)
 					}
 				}
-				a := newMessageInjectingAgent(run, toolautocall.Config{}, nil, injection)
+				a := newMessageInjectingAgent(run, toolautocall.Config{}, nil)
 				opts := []agent.Option{agent.WithSession(session), agent.Stream(stream)}
 				if tc.initialOptionID != "" {
 					opts = append(opts, agent.WithServiceID(tc.initialOptionID))
@@ -199,10 +192,9 @@ func TestMessageInjection_DeliversMessageQueuedBeforeRunOnce(t *testing.T) {
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
 		captured = slices.Clone(messages)
 	}).AddText("done").Build()}
-	injection := &agent.MessageInjector{}
-	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, nil, injection)
+	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, nil)
 	session := &agent.Session{}
-	if err := injection.EnqueueMessages(session, message.NewText("queued before run")); err != nil {
+	if err := session.EnqueueMessages(message.NewText("queued before run")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -212,7 +204,7 @@ func TestMessageInjection_DeliversMessageQueuedBeforeRunOnce(t *testing.T) {
 	if got := messageTexts(captured); !slices.Equal(got, []string{"original", "queued before run"}) {
 		t.Fatalf("provider messages = %v", got)
 	}
-	pending, err := injection.PendingMessages(session)
+	pending, err := session.PendingMessages()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,10 +218,9 @@ func TestMessageInjection_DeliversQueuedMessageAfterSessionRoundTrip(t *testing.
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
 		captured = slices.Clone(messages)
 	}).AddText("done").Build()}
-	injection := &agent.MessageInjector{}
-	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, nil, injection)
+	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, nil)
 	session := &agent.Session{}
-	if err := injection.EnqueueMessages(session, message.NewText("queued before serialization")); err != nil {
+	if err := session.EnqueueMessages(message.NewText("queued before serialization")); err != nil {
 		t.Fatal(err)
 	}
 	data, err := json.Marshal(session)
@@ -247,12 +238,22 @@ func TestMessageInjection_DeliversQueuedMessageAfterSessionRoundTrip(t *testing.
 	if got := messageTexts(captured); !slices.Equal(got, []string{"original", "queued before serialization"}) {
 		t.Fatalf("provider messages = %v", got)
 	}
+	data, err = json.Marshal(&restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterRun agent.Session
+	if err := json.Unmarshal(data, &afterRun); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := afterRun.PendingMessages(); err != nil || len(pending) != 0 {
+		t.Fatalf("restoring the session after delivery: pending = %v, err = %v", pending, err)
+	}
 }
 
 func TestMessageInjection_LoopsWhenNoActionableFunctionCallsAndPendingMessages(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			injection := &agent.MessageInjector{}
 			session := &agent.Session{}
 			var calls int
 			run := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -260,7 +261,7 @@ func TestMessageInjection_LoopsWhenNoActionableFunctionCallsAndPendingMessages(t
 					calls++
 					switch calls {
 					case 1:
-						if err := injection.EnqueueMessages(session, message.NewText("injected during first call")); err != nil {
+						if err := session.EnqueueMessages(message.NewText("injected during first call")); err != nil {
 							t.Fatal(err)
 						}
 					case 2:
@@ -277,10 +278,10 @@ func TestMessageInjection_LoopsWhenNoActionableFunctionCallsAndPendingMessages(t
 				}
 			}
 			a := agent.New(agent.ProviderConfig{
-				Run:         run,
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run:     run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
-				MessageInjector:                         injection,
+				EnableMessageInjection:                  true,
 				HistoryProvider:                         agent.NewHistoryProvider(agent.HistoryProviderConfig{SourceID: "test"}),
 				RequirePerServiceCallHistoryPersistence: true,
 			})
@@ -302,7 +303,6 @@ func TestMessageInjection_LoopsWhenNoActionableFunctionCallsAndPendingMessages(t
 func TestMessageInjection_DoesNotLoopWhenActionableFunctionCallsPresent(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			injection := &agent.MessageInjector{}
 			session := &agent.Session{}
 			var events []string
 			var calls int
@@ -312,7 +312,7 @@ func TestMessageInjection_DoesNotLoopWhenActionableFunctionCallsPresent(t *testi
 					events = append(events, fmt.Sprintf("provider-%d", calls))
 					switch calls {
 					case 1:
-						if err := injection.EnqueueMessages(session, message.NewText("injected")); err != nil {
+						if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 							t.Fatal(err)
 						}
 						yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
@@ -335,10 +335,10 @@ func TestMessageInjection_DoesNotLoopWhenActionableFunctionCallsPresent(t *testi
 				return "tool result", nil
 			})
 			a := agent.New(agent.ProviderConfig{
-				Run:         run,
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run:     run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
-				MessageInjector:                         injection,
+				EnableMessageInjection:                  true,
 				HistoryProvider:                         agent.NewHistoryProvider(agent.HistoryProviderConfig{SourceID: "test"}),
 				RequirePerServiceCallHistoryPersistence: true,
 				Tools:                                   []tool.Tool{fn},
@@ -357,10 +357,59 @@ func TestMessageInjection_DoesNotLoopWhenActionableFunctionCallsPresent(t *testi
 	}
 }
 
+func TestMessageInjection_WaitsForApprovalBeforeDeliveringQueuedMessages(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			session := &agent.Session{}
+			request := &message.ToolApprovalRequestContent{
+				RequestID: "approval",
+				ToolCall:  &message.FunctionCallContent{CallID: "call", Name: "lookup", Arguments: "{}"},
+			}
+			lookup := tool.ApprovalRequiredFunc(functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+				return "approved result", nil
+			}))
+			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(context.Context, []*message.Message, ...agent.Option) {
+				if err := session.EnqueueMessages(message.NewText("queued")); err != nil {
+					t.Fatal(err)
+				}
+			}).Add(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{request}}).
+				NewTurn(func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
+					n := len(messages)
+					if n < 2 || messages[n-1].String() != "queued" || messages[n-2].Role != message.RoleTool || len(messages[n-2].Contents) != 1 {
+						t.Fatalf("expected the tool result immediately before the queued message, got %v", messages)
+					}
+					result, ok := messages[n-2].Contents[0].(*message.FunctionResultContent)
+					if !ok || result.CallID != "call" || result.Result != "approved result" {
+						t.Fatalf("unexpected tool result: %v", result)
+					}
+				}).AddText("done").Build()}
+			a := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, []tool.Tool{lookup})
+			opts := []agent.Option{agent.WithSession(session), agent.Stream(stream)}
+			response, err := a.RunText(t.Context(), "start", opts...).Collect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			contents := slices.Collect(response.Contents())
+			if len(contents) != 1 {
+				t.Fatalf("approval request not returned to the caller: %v", contents)
+			}
+			approval, ok := contents[0].(*message.ToolApprovalRequestContent)
+			if !ok || approval.RequestID != request.RequestID {
+				t.Fatalf("unexpected approval request: %v", contents[0])
+			}
+			if pending, err := session.PendingMessages(); err != nil || !slices.Equal(messageTexts(pending), []string{"queued"}) {
+				t.Fatalf("while awaiting approval: pending = %v, err = %v", pending, err)
+			}
+			if _, err := a.RunMessage(t.Context(), message.New(approval.CreateResponse(true, "")), opts...).Collect(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestMessageInjection_ActionableFunctionCallOnLaterIterationAggregatesUsage(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			injection := &agent.MessageInjector{}
 			session := &agent.Session{}
 			var events []string
 			var calls int
@@ -371,7 +420,7 @@ func TestMessageInjection_ActionableFunctionCallOnLaterIterationAggregatesUsage(
 					var content message.Content
 					switch calls {
 					case 1:
-						if err := injection.EnqueueMessages(session, message.NewText("injected")); err != nil {
+						if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 							t.Fatal(err)
 						}
 						content = &message.TextContent{Text: "queued"}
@@ -393,10 +442,10 @@ func TestMessageInjection_ActionableFunctionCallOnLaterIterationAggregatesUsage(
 				return "tool result", nil
 			})
 			a := agent.New(agent.ProviderConfig{
-				Run:         run,
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run:     run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
-				MessageInjector:                         injection,
+				EnableMessageInjection:                  true,
 				RequirePerServiceCallHistoryPersistence: true,
 				Tools:                                   []tool.Tool{fn},
 			})
@@ -424,7 +473,6 @@ func TestMessageInjection_ActionableFunctionCallOnLaterIterationAggregatesUsage(
 func TestMessageInjection_LoopsWhenOnlyInformationalFunctionCallsAndPendingMessages(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			injection := &agent.MessageInjector{}
 			session := &agent.Session{}
 			var calls int
 			run := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -432,7 +480,7 @@ func TestMessageInjection_LoopsWhenOnlyInformationalFunctionCallsAndPendingMessa
 					calls++
 					switch calls {
 					case 1:
-						if err := injection.EnqueueMessages(session, message.NewText("injected")); err != nil {
+						if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 							t.Fatal(err)
 						}
 						yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
@@ -451,10 +499,10 @@ func TestMessageInjection_LoopsWhenOnlyInformationalFunctionCallsAndPendingMessa
 				}
 			}
 			a := agent.New(agent.ProviderConfig{
-				Run:         run,
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run:     run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
-				MessageInjector:                         injection,
+				EnableMessageInjection:                  true,
 				HistoryProvider:                         agent.NewHistoryProvider(agent.HistoryProviderConfig{SourceID: "test"}),
 				RequirePerServiceCallHistoryPersistence: true,
 			})
@@ -472,14 +520,13 @@ func TestMessageInjection_LoopsWhenOnlyInformationalFunctionCallsAndPendingMessa
 func TestMessageInjection_DeliversPendingMessageAfterRunAndSessionRoundTrip(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			injection := &agent.MessageInjector{}
 			session := &agent.Session{}
 			firstRun := true
 			var captured []*message.Message
 			run := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 				return func(yield func(*agent.ResponseUpdate, error) bool) {
 					if firstRun {
-						if err := injection.EnqueueMessages(session, message.NewText("injected before serialization")); err != nil {
+						if err := session.EnqueueMessages(message.NewText("injected before serialization")); err != nil {
 							t.Fatal(err)
 						}
 						// The tool loop reaches its limit, leaving the last injected message pending.
@@ -498,10 +545,10 @@ func TestMessageInjection_DeliversPendingMessageAfterRunAndSessionRoundTrip(t *t
 				return "tool result", nil
 			})
 			a := agent.New(agent.ProviderConfig{
-				Run:         run,
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run:     run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
-				MessageInjector:                         injection,
+				EnableMessageInjection:                  true,
 				HistoryProvider:                         agent.NewHistoryProvider(agent.HistoryProviderConfig{SourceID: "test"}),
 				RequirePerServiceCallHistoryPersistence: true,
 				Tools:                                   []tool.Tool{fn},
@@ -509,7 +556,7 @@ func TestMessageInjection_DeliversPendingMessageAfterRunAndSessionRoundTrip(t *t
 			if _, err := a.RunText(t.Context(), "first run message", agent.WithSession(session), agent.Stream(stream)).Collect(); err != nil {
 				t.Fatal(err)
 			}
-			pending, err := injection.PendingMessages(session)
+			pending, err := session.PendingMessages()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -536,7 +583,7 @@ func TestMessageInjection_DeliversPendingMessageAfterRunAndSessionRoundTrip(t *t
 			if response.String() != "final response" {
 				t.Errorf("response = %q, want final response", response.String())
 			}
-			pending, err = injection.PendingMessages(&restored)
+			pending, err = restored.PendingMessages()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -557,7 +604,6 @@ func TestMessageInjection_StreamingSurfacesUsageFromEveryIteration(t *testing.T)
 
 func testMessageInjectionUsageAcrossIterations(t *testing.T, stream bool) {
 	t.Helper()
-	injection := &agent.MessageInjector{}
 	session := &agent.Session{}
 	var calls int
 	run := func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -567,7 +613,7 @@ func testMessageInjectionUsageAcrossIterations(t *testing.T, stream bool) {
 				t.Fatal("unexpected extra provider call")
 			}
 			if calls < 3 {
-				if err := injection.EnqueueMessages(session, message.NewText(fmt.Sprintf("injected %d", calls))); err != nil {
+				if err := session.EnqueueMessages(message.NewText(fmt.Sprintf("injected %d", calls))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -583,7 +629,7 @@ func testMessageInjectionUsageAcrossIterations(t *testing.T, stream bool) {
 			}, nil)
 		}
 	}
-	a := newMessageInjectingAgent(run, toolautocall.Config{}, nil, injection)
+	a := newMessageInjectingAgent(run, toolautocall.Config{}, nil)
 	var response agent.Response
 	var streamedUsage [][3]int64
 	for update, err := range a.RunText(t.Context(), "original", agent.WithSession(session), agent.Stream(stream)) {
@@ -622,7 +668,6 @@ func TestMessageInjection_PreservesProviderResponseWhileAggregatingUsage(t *test
 		state string
 		usage message.UsageDetails
 	}
-	injection := &agent.MessageInjector{}
 	session := &agent.Session{}
 	var serviceResponses []*providerResponse
 	run := func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -632,7 +677,7 @@ func TestMessageInjection_PreservesProviderResponseWhileAggregatingUsage(t *test
 				t.Fatal("unexpected extra provider call")
 			}
 			if call < 3 {
-				if err := injection.EnqueueMessages(session, message.NewText(fmt.Sprintf("injected %d", call))); err != nil {
+				if err := session.EnqueueMessages(message.NewText(fmt.Sprintf("injected %d", call))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -647,7 +692,7 @@ func TestMessageInjection_PreservesProviderResponseWhileAggregatingUsage(t *test
 			}}, nil)
 		}
 	}
-	a := newMessageInjectingAgent(run, toolautocall.Config{}, nil, injection)
+	a := newMessageInjectingAgent(run, toolautocall.Config{}, nil)
 	response, err := a.RunText(t.Context(), "original", agent.WithSession(session), agent.Stream(false)).Collect()
 	if err != nil {
 		t.Fatal(err)
@@ -684,7 +729,7 @@ func TestMessageInjection_SingleServiceCallPreservesProviderUsage(t *testing.T) 
 	}).Add(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
 		&message.TextContent{Text: "done"}, serviceUsage,
 	}}).Build()}
-	a := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, nil, &agent.MessageInjector{})
+	a := newMessageInjectingAgent(runner.Run, toolautocall.Config{}, nil)
 	response, err := a.RunText(t.Context(), "original", agent.WithSession(&agent.Session{}), agent.Stream(false)).Collect()
 	if err != nil {
 		t.Fatal(err)
@@ -713,8 +758,7 @@ func messageInjectionUsageForCall(call int) message.UsageDetails {
 }
 
 func TestMessageInjection_ConcurrentEnqueuesDoNotLoseMessages(t *testing.T) {
-	injection := &agent.MessageInjector{}
-	session := &agent.Session{}
+	session := agenttest.CreateSession()
 	const goroutineCount = 16
 	const messagesPerGoroutine = 100
 
@@ -728,7 +772,7 @@ func TestMessageInjection_ConcurrentEnqueuesDoNotLoseMessages(t *testing.T) {
 			ready.Done()
 			<-start
 			for messageIndex := range messagesPerGoroutine {
-				if err := injection.EnqueueMessages(session, message.NewText(fmt.Sprintf("%d-%d", goroutineIndex, messageIndex))); err != nil {
+				if err := session.EnqueueMessages(message.NewText(fmt.Sprintf("%d-%d", goroutineIndex, messageIndex))); err != nil {
 					t.Errorf("EnqueueMessages error: %v", err)
 					return
 				}
@@ -739,7 +783,7 @@ func TestMessageInjection_ConcurrentEnqueuesDoNotLoseMessages(t *testing.T) {
 	close(start)
 	waitGroup.Wait()
 
-	pending, err := injection.PendingMessages(session)
+	pending, err := session.PendingMessages()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -794,12 +838,11 @@ func TestMessageInjection_ExternalHistoryRetainsImagesAcrossToolRounds(t *testin
 						return nil
 					},
 				})
-				injection := &agent.MessageInjector{}
 				session := &agent.Session{}
 				var fetchCalls, noopCalls int
 				fetch := functool.MustNew(functool.Config{Name: "fetch"}, func(context.Context, struct{}) (string, error) {
 					fetchCalls++
-					if err := injection.EnqueueMessages(session, message.New(&message.URIContent{
+					if err := session.EnqueueMessages(message.New(&message.URIContent{
 						URI: "https://example.invalid/image.png", MediaType: "image/png",
 					})); err != nil {
 						return "", err
@@ -843,9 +886,10 @@ func TestMessageInjection_ExternalHistoryRetainsImagesAcrossToolRounds(t *testin
 					}
 				}
 				a := agent.New(agent.ProviderConfig{
-					Run: run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+					Run: run, RunLoop: toolautocall.New(toolautocall.Config{}),
 				}, agent.Config{
-					HistoryProvider: history, MessageInjector: injection,
+					HistoryProvider:                         history,
+					EnableMessageInjection:                  true,
 					RequirePerServiceCallHistoryPersistence: perCall,
 					Tools:                                   []tool.Tool{fetch, noop},
 				})
@@ -867,7 +911,7 @@ func TestMessageInjection_ExternalHistoryRetainsImagesAcrossToolRounds(t *testin
 				if memory, err := session.InMemoryHistory(""); err != nil || len(memory) != 0 {
 					t.Errorf("external history unexpectedly used session in-memory history: %v %v", memory, err)
 				}
-				if pending, err := injection.PendingMessages(session); err != nil || len(pending) != 0 {
+				if pending, err := session.PendingMessages(); err != nil || len(pending) != 0 {
 					t.Errorf("delivered image remained queued: %v %v", pending, err)
 				}
 			})
@@ -875,13 +919,13 @@ func TestMessageInjection_ExternalHistoryRetainsImagesAcrossToolRounds(t *testin
 	}
 }
 
-func newMessageInjectingAgent(run agent.RunFunc, config toolautocall.Config, tools []tool.Tool, injection *agent.MessageInjector) *agent.Agent {
+func newMessageInjectingAgent(run agent.RunFunc, config toolautocall.Config, tools []tool.Tool) *agent.Agent {
 	return agent.New(agent.ProviderConfig{
-		Run:         run,
-		Middlewares: []agent.Middleware{toolautocall.New(config)},
+		Run:     run,
+		RunLoop: toolautocall.New(config),
 	}, agent.Config{
-		MessageInjector: injection,
-		Tools:           tools,
+		EnableMessageInjection: true,
+		Tools:                  tools,
 	})
 }
 

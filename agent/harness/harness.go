@@ -93,8 +93,8 @@ const memoryDirectory = "agent-file-memory"
 //
 // Caller middleware remains outermost; built-in context providers precede
 // caller providers. Harness instructions precede caller run options. Existing
-// history, message injection, tools and explicit history-conflict settings are
-// retained. Per-service-call history persistence is enabled.
+// history, tools and explicit history-conflict settings are retained. Message
+// injection and per-service-call history persistence are enabled.
 //
 // File memory uses a unique persisted working folder per session below
 // WorkingDirectory/agent-file-memory. That subtree is excluded from default
@@ -107,12 +107,12 @@ const memoryDirectory = "agent-file-memory"
 // panic contracts; filesystem setup failures return an error.
 func AgentConfig(settings Config, cfg agent.Config) (agent.Config, error) {
 	middlewares := slices.Clone(cfg.Middlewares)
-	middlewares = append(middlewares, agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	middlewares = append(middlewares, agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			telemetry.MarkUsed(telemetry.FeatureHarnessAgent)
 			next(ctx, messages, options...)(yield)
 		}
-	}))
+	}})
 	if !settings.DisableToolApproval {
 		middlewares = append(middlewares, toolapproval.New(settings.ToolApproval))
 	}
@@ -189,15 +189,13 @@ func AgentConfig(settings Config, cfg agent.Config) (agent.Config, error) {
 	if cfg.HistoryProvider == nil {
 		cfg.HistoryProvider = agent.NewInMemoryHistoryProvider(agent.InMemoryHistoryProviderConfig{})
 	}
-	if cfg.MessageInjector == nil {
-		cfg.MessageInjector = &agent.MessageInjector{}
-	}
 	if cfg.WarnOnHistoryProviderConflict == nil {
 		cfg.WarnOnHistoryProviderConflict = new(false)
 	}
 	if cfg.ThrowOnHistoryProviderConflict == nil {
 		cfg.ThrowOnHistoryProviderConflict = new(false)
 	}
+	cfg.EnableMessageInjection = true
 	cfg.RequirePerServiceCallHistoryPersistence = true
 	return cfg, nil
 }

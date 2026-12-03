@@ -15,7 +15,6 @@ import (
 	"github.com/microsoft/agent-framework-go/format"
 	"github.com/microsoft/agent-framework-go/internal/agentopts"
 	"github.com/microsoft/agent-framework-go/internal/telemetry"
-	"github.com/microsoft/agent-framework-go/internal/toolmiddleware"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/tool"
 )
@@ -30,19 +29,17 @@ type ProviderConfig struct {
 	// ProviderName identifies the underlying provider implementation.
 	ProviderName string
 
-	// Run executes a request and streams response updates.
+	// Run executes a single provider request and streams response updates.
 	Run RunFunc
 
-	// Middlewares wrap Run after agent history and context providers.
-	// Structured-output decoding wraps these middlewares to process their final response.
-	Middlewares []Middleware
-
-	// ManagesToolExecution indicates that Run invokes function tools supplied through
-	// [WithTool], rather than only returning function call requests. When true,
-	// [New] applies [Config.FunctionMiddlewares] to those tools immediately before
-	// Run, after provider middleware. Run must use the tools in its options, not
-	// retained originals. The provider remains responsible for execution and approvals.
-	ManagesToolExecution bool
+	// RunLoop builds a run from the prepared provider call for an invocation.
+	// The returned function can call it repeatedly, for example to send tool
+	// results back to the model. Each call goes through message injection,
+	// per-call history, and provider middleware, when configured, before Run.
+	// Structured output is decoded from the loop's final response.
+	// If RunLoop is nil, the agent uses the prepared call directly.
+	// A non-nil RunLoop must return a non-nil function.
+	RunLoop func(call RunFunc) RunFunc
 
 	// Format creates a provider response format for the structured output value.
 	Format func(v any) (format.ResponseFormat, error)
@@ -81,6 +78,17 @@ type Config struct {
 	// successful persistence and session ID updates until run completion.
 	RequirePerServiceCallHistoryPersistence bool
 
+	// EnableMessageInjection delivers messages queued with [Session.EnqueueMessages]
+	// on the next provider call. When false (the default), messages stay queued.
+	// A message queued during a call does not interrupt it. It triggers a follow-up
+	// call in the same run unless tool execution or approval is pending.
+	//
+	// When injection triggers another call, streaming yields updates from each
+	// call. Non-streaming returns the final response with usage from all calls.
+	// To retain injected messages across foreground calls to a stateless provider,
+	// also enable [Config.RequirePerServiceCallHistoryPersistence].
+	EnableMessageInjection bool
+
 	// ThrowOnHistoryProviderConflict controls whether a configured
 	// HistoryProvider conflicting with service-managed history returns an error.
 	// The default is true.
@@ -96,8 +104,10 @@ type Config struct {
 	// Returning an error takes precedence. The default is true.
 	ClearOnHistoryProviderConflict *bool
 
-	// ContextProviders inject context before each agent run and receive completion
-	// notifications at the configured history persistence boundary.
+	// ContextProviders supply context for new runs. On resume, the agent skips
+	// [ContextProvider.Invoking], but a [MiddlewareContextProvider] can still
+	// contribute middleware. [Config.RequirePerServiceCallHistoryPersistence]
+	// controls when providers receive completion notifications.
 	ContextProviders []ContextProvider
 
 	// Logger receives run, middleware, and provider diagnostics.
@@ -109,19 +119,10 @@ type Config struct {
 	// DisableRunLogs disables automatic run logging when Logger is set.
 	DisableRunLogs bool
 
-	// Middlewares wrap the agent lifecycle before history and context providers.
+	// Middlewares wrap agent runs, provider calls, and function invocations.
+	// Within each category the first entry is outermost, followed by later
+	// entries, run options, and context-provider contributions. Nil entries are ignored.
 	Middlewares []Middleware
-
-	// FunctionMiddlewares intercept individual function calls in registration order,
-	// with the first outermost. They apply to tools supplied by context providers
-	// and additional tools configured on automatic tool execution, as well as Tools.
-	FunctionMiddlewares []FunctionInvocationMiddleware
-
-	// MessageInjector configures mid-run message injection. Call its
-	// EnqueueMessages method to queue messages. Nil disables message injection.
-	// Enable [Config.RequirePerServiceCallHistoryPersistence] to retain injected
-	// messages and earlier responses between foreground calls to a stateless service.
-	MessageInjector *MessageInjector
 
 	// Tools are added to every run.
 	Tools []tool.Tool
@@ -140,32 +141,11 @@ func New(prov ProviderConfig, cfg Config) *Agent {
 		cfg.ID = uuid.NewString()
 	}
 
-	cfg.RunOptions = slices.Clone(cfg.RunOptions)
-	functionMiddlewares := slices.DeleteFunc(slices.Clone(cfg.FunctionMiddlewares), func(mf FunctionInvocationMiddleware) bool { return mf == nil })
-	if len(functionMiddlewares) > 0 {
-		cfg.RunOptions = append(cfg.RunOptions, toolmiddleware.Wrapper(func(fn tool.FuncTool) tool.FuncTool {
-			return &functionInvocationTool{FuncTool: fn, middlewares: functionMiddlewares}
-		}))
-	}
+	runOptions := slices.Clone(cfg.RunOptions)
 	for _, tool := range cfg.Tools {
 		if tool != nil {
-			cfg.RunOptions = append(cfg.RunOptions, WithTool(tool))
+			runOptions = append(runOptions, WithTool(tool))
 		}
-	}
-	agentMiddlewares := cfg.Middlewares
-	if cfg.Logger != nil && !cfg.DisableRunLogs {
-		agentMiddlewares = append([]Middleware{newRunLoggerMiddleware(cfg.Logger, cfg.LogSensitiveData)}, agentMiddlewares...)
-	}
-	providerMiddlewares := make([]Middleware, 0, len(prov.Middlewares)+3)
-	if prov.Format != nil || prov.Unmarshal != nil {
-		providerMiddlewares = append(providerMiddlewares, &structuredOutputMiddleware{
-			format:    prov.Format,
-			unmarshal: prov.Unmarshal,
-		})
-	}
-	providerMiddlewares = append(providerMiddlewares, prov.Middlewares...)
-	if cfg.MessageInjector != nil {
-		providerMiddlewares = append(providerMiddlewares, MiddlewareFunc(cfg.MessageInjector.run))
 	}
 	contextProviders := make([]ContextProvider, 0, len(cfg.ContextProviders))
 	for _, provider := range cfg.ContextProviders {
@@ -184,7 +164,7 @@ func New(prov ProviderConfig, cfg Config) *Agent {
 		name:                             cfg.Name,
 		description:                      cfg.Description,
 		provider:                         prov,
-		runOptions:                       cfg.RunOptions,
+		runOptions:                       runOptions,
 		logger:                           cfg.Logger,
 		historyProvider:                  historyProvider,
 		perServiceCallHistoryPersistence: cfg.RequirePerServiceCallHistoryPersistence,
@@ -195,19 +175,25 @@ func New(prov ProviderConfig, cfg Config) *Agent {
 		clearOnHistoryConflict:           cfg.ClearOnHistoryProviderConflict == nil || *cfg.ClearOnHistoryProviderConflict,
 		contextProviders:                 contextProviders,
 	}
+	if cfg.Logger != nil && !cfg.DisableRunLogs {
+		a.middleware.agent = append(a.middleware.agent, newRunLoggerMiddleware(cfg.Logger, cfg.LogSensitiveData))
+	}
+	if prov.Format != nil || prov.Unmarshal != nil {
+		a.structuredOutput = &structuredOutputMiddleware{format: prov.Format, unmarshal: prov.Unmarshal}
+	}
+	if cfg.EnableMessageInjection {
+		a.middleware.provider = append(a.middleware.provider, injectMessages)
+	}
 	if a.perServiceCallHistoryPersistence {
-		providerMiddlewares = append(providerMiddlewares, MiddlewareFunc(a.persistServiceCallHistory))
+		a.middleware.provider = append(a.middleware.provider, a.persistServiceCallHistory)
 	}
-	providerRun := prov.Run
-	if prov.ManagesToolExecution {
-		providerRun = wrapFuncTools(providerRun)
+	for _, m := range cfg.Middlewares {
+		if m != nil {
+			a.middleware.add(m.Hooks())
+		}
 	}
-	if len(providerMiddlewares) == 0 {
-		a.providerPipeline = providerRun
-	} else {
-		a.providerPipeline = compileRunChain(providerRun, providerMiddlewares)
-	}
-	a.runPipeline = compileRunChain(a.invoke, agentMiddlewares)
+	a.providerCall = compileRunChain(a.provider.Run, a.middleware.provider)
+	a.runPipeline = compileRunChain(a.invoke, a.middleware.agent)
 	return a
 }
 
@@ -217,7 +203,9 @@ type Agent struct {
 	name             string
 	description      string
 	provider         ProviderConfig
-	providerPipeline RunFunc
+	middleware       middlewareSet
+	providerCall     RunFunc
+	structuredOutput *structuredOutputMiddleware
 	runPipeline      RunFunc
 
 	runOptions []Option
@@ -309,7 +297,12 @@ func (a *Agent) Run(ctx context.Context, messages []*message.Message, options ..
 	if err != nil {
 		return errorResponseStream(err)
 	}
-	return ResponseStream(a.runPipeline(ctx, preparedMessages, options...))
+	m, options := takeMiddleware(options, true)
+	run := a.runPipeline
+	if len(m.agent) > 0 {
+		run = compileRunChain(compileRunChain(a.invoke, m.agent), a.middleware.agent)
+	}
+	return ResponseStream(run(ctx, preparedMessages, options...))
 }
 
 func errorResponseStream(err error) ResponseStream {
@@ -334,20 +327,13 @@ func (a *Agent) invoke(ctx context.Context, messages []*message.Message, options
 				options = append(slices.Clone(options), WithServiceID(sessionID))
 			}
 		}
-		rawContinuationToken, _ := GetOption(options, WithContinuationToken)
-		continuationState, err := parseContinuationToken(rawContinuationToken)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		continuationToken := continuationState.InnerToken
+		continuationToken, _ := GetOption(options, WithContinuationToken)
 		noSession, _ := GetOption(options, noSessionProvided)
-		stream, _ := GetOption(options, Stream)
-		inputMessages := messages
 		lifecycleOptions := withoutContinuationToken(options)
 
-		if !a.perServiceCallHistoryPersistence {
-			if history := a.historyProviderForRun(session, options, continuationToken, noSession); history != nil {
+		var err error
+		if !a.perServiceCallHistoryPersistence && continuationToken == "" {
+			if history := a.historyProviderForSession(session, options, noSession); history != nil {
 				messages, err = history.Invoking(ctx, InvokingContext{Messages: messages, Options: lifecycleOptions})
 				if err != nil {
 					yield(nil, err)
@@ -359,13 +345,12 @@ func (a *Agent) invoke(ctx context.Context, messages []*message.Message, options
 		runContextProviders := continuationToken == "" && len(a.contextProviders) > 0
 		if runContextProviders {
 			options = lifecycleOptions
-			for _, provider := range a.contextProviders {
-				var err error
-				messages, options, err = provider.Invoking(ctx, InvokingContext{Messages: messages, Options: options})
-				if err != nil {
-					yield(nil, err)
-					return
-				}
+		}
+		for _, provider := range a.contextProviders {
+			messages, options, err = prepareContextProvider(ctx, provider, InvokingContext{Messages: messages, Options: options}, runContextProviders)
+			if err != nil {
+				yield(nil, err)
+				return
 			}
 		}
 
@@ -373,69 +358,34 @@ func (a *Agent) invoke(ctx context.Context, messages []*message.Message, options
 		notifyAtEnd := !a.perServiceCallHistoryPersistence || continuationToken != "" || allowBackground
 		var historyStoreProvider HistoryProvider
 		if notifyAtEnd {
-			historyStoreProvider = a.historyProviderForRun(session, options, continuationToken, noSession)
+			historyStoreProvider = a.historyProviderForSession(session, options, noSession)
 		}
-
-		requestMessages := messages
-		trackContinuationUpdates := stream || continuationToken != ""
 
 		// invocationState groups values captured by the provider sequence's yield
 		// callback so range-over-function lowering heap-boxes one object instead of
 		// allocating each captured local separately.
 		var state struct {
-			contextResponse     *Response
-			historyResponse     *Response
-			continuationUpdates []*ResponseUpdate
-			conversationID      *string
-			runErr              error
-			stopped             bool
+			response       *Response
+			conversationID *string
+			runErr         error
+			stopped        bool
 		}
-		if historyStoreProvider != nil {
-			state.historyResponse = new(Response)
+		if historyStoreProvider != nil || notifyAtEnd && len(a.contextProviders) > 0 {
+			state.response = new(Response)
 		}
-		if runContextProviders && notifyAtEnd {
-			state.contextResponse = new(Response)
+		run, providerOptions, err := a.pipelineForRun(messages, options)
+		if err != nil {
+			yield(nil, err)
+			return
 		}
-		if trackContinuationUpdates {
-			state.continuationUpdates = cloneResponseUpdates(continuationState.ResponseUpdates)
-		}
-		providerOptions := options
-		if continuationToken != "" {
-			providerOptions = append(slices.Clone(options), WithContinuationToken(continuationToken))
-			if saved := continuationState.ResponseUpdates; len(saved) != 0 {
-				if last := saved[len(saved)-1]; last != nil {
-					providerOptions = append(providerOptions, agentopts.ContinuationHistory{ResponseID: last.ResponseID, ConversationID: last.ConversationID})
-				}
-			}
-		}
-		for update, err := range a.providerPipeline(ctx, messages, providerOptions...) {
+		for update, err := range run(ctx, messages, providerOptions...) {
 			if update != nil {
 				a.setAuthor(update)
 				if update.ConversationID != nil {
 					state.conversationID = update.ConversationID
 				}
-				if trackContinuationUpdates {
-					state.continuationUpdates = append(state.continuationUpdates, cloneResponseUpdate(update))
-				}
-				if state.historyResponse != nil {
-					state.historyResponse.Update(update)
-				}
-				if state.contextResponse != nil {
-					state.contextResponse.Update(update)
-				}
-				if update.ContinuationToken != "" {
-					var tokenInputMessages []*message.Message
-					var tokenResponseUpdates []*ResponseUpdate
-					if stream {
-						tokenInputMessages = inputMessagesForContinuation(inputMessages, continuationState)
-						tokenResponseUpdates = state.continuationUpdates
-					}
-					wrappedToken, err := wrapContinuationToken(update.ContinuationToken, tokenInputMessages, tokenResponseUpdates)
-					if err != nil {
-						yield(nil, err)
-						return
-					}
-					update.ContinuationToken = wrappedToken
+				if state.response != nil {
+					state.response.Update(update)
 				}
 			}
 			if err != nil {
@@ -461,48 +411,28 @@ func (a *Agent) invoke(ctx context.Context, messages []*message.Message, options
 			}
 		}
 
-		var storeResponseMessages []*message.Message
-		if state.historyResponse != nil {
-			storeResponseMessages = state.historyResponse.Messages
+		if state.response == nil {
+			return
 		}
+		state.response.Coalesce()
+		invoked := InvokedContext{RequestMessages: messages, ResponseMessages: state.response.Messages, Options: withoutContinuationToken(options), Err: state.runErr}
 		if continuationToken != "" {
 			historyStoreProvider = a.historyProviderForSession(session, options, noSession)
-			requestMessages = inputMessagesForContinuation(nil, continuationState)
-			continuationResponse := responseFromUpdates(state.continuationUpdates)
-			storeResponseMessages = continuationResponse.Messages
 		}
-		if historyStoreProvider != nil {
-			storeHistory := a.shouldStoreHistoryProvider(historyStoreProvider, session)
-			if storeHistory {
-				if continuationToken == "" {
-					state.historyResponse.Coalesce()
-					storeResponseMessages = state.historyResponse.Messages
+		if a.shouldStoreHistoryProvider(historyStoreProvider, session) {
+			if err := historyStoreProvider.Invoked(ctx, invoked); err != nil {
+				if !state.stopped {
+					yield(nil, err)
 				}
-				if err := historyStoreProvider.Invoked(ctx, InvokedContext{RequestMessages: requestMessages, ResponseMessages: storeResponseMessages, Options: withoutContinuationToken(options), Err: state.runErr}); err != nil {
-					if !state.stopped {
-						yield(nil, err)
-					}
-					return
-				}
+				return
 			}
 		}
-
-		if runContextProviders || continuationToken != "" && len(a.contextProviders) > 0 {
-			var contextStoreResponseMessages []*message.Message
-			if continuationToken != "" {
-				continuationResponse := responseFromUpdates(state.continuationUpdates)
-				contextStoreResponseMessages = continuationResponse.Messages
-			} else {
-				state.contextResponse.Coalesce()
-				contextStoreResponseMessages = state.contextResponse.Messages
-			}
-			for _, provider := range a.contextProviders {
-				if err := provider.Invoked(ctx, InvokedContext{RequestMessages: requestMessages, ResponseMessages: contextStoreResponseMessages, Options: withoutContinuationToken(options), Err: state.runErr}); err != nil {
-					if !state.stopped {
-						yield(nil, err)
-					}
-					return
+		for _, provider := range a.contextProviders {
+			if err := provider.Invoked(ctx, invoked); err != nil {
+				if !state.stopped {
+					yield(nil, err)
 				}
+				return
 			}
 		}
 	}
@@ -545,13 +475,6 @@ func withoutContinuationToken(options []Option) []Option {
 		return options
 	}
 	return slices.DeleteFunc(slices.Clone(options), isToken)
-}
-
-func (a *Agent) historyProviderForRun(session *Session, options []Option, continuationToken string, noSession bool) HistoryProvider {
-	if continuationToken != "" {
-		return nil
-	}
-	return a.historyProviderForSession(session, options, noSession)
 }
 
 func (a *Agent) historyProviderForSession(session *Session, options []Option, noSession bool) HistoryProvider {
@@ -621,13 +544,8 @@ func (a *Agent) prepareRun(ctx context.Context, messages []*message.Message, opt
 		optionsOwned = true
 	}
 
-	if token, _ := GetOption(options, WithContinuationToken); token != "" {
-		if _, err := parseContinuationToken(token); err != nil {
-			return nil, nil, nil, err
-		}
-		if len(messages) > 0 {
-			return nil, nil, nil, errors.New("messages are not allowed when continuing a background response using a continuation token")
-		}
+	if token, _ := GetOption(options, WithContinuationToken); token != "" && len(messages) > 0 {
+		return nil, nil, nil, errors.New("messages are not allowed when continuing a background response using a continuation token")
 	}
 
 	if session, ok := GetOption(options, WithSession); !ok || session == nil {

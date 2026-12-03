@@ -19,7 +19,6 @@ import (
 	"github.com/microsoft/agent-framework-go/agent/harness/toolautocall"
 	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/internal/messagetest"
-	"github.com/microsoft/agent-framework-go/internal/toolmiddleware"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/tool"
 	"github.com/microsoft/agent-framework-go/tool/functool"
@@ -39,200 +38,7 @@ func (schemaOnlyTool) ReturnSchema() any {
 	return nil
 }
 
-type tracerFunc func(context.Context, *message.FunctionCallContent, tool.Tool) (context.Context, func(error))
-
-func (f tracerFunc) StartToolCall(ctx context.Context, call *message.FunctionCallContent, definition tool.Tool) (context.Context, func(error)) {
-	return f(ctx, call, definition)
-}
-
-func TestFunctionInvoking_Tracer(t *testing.T) {
-	toolErr := errors.New("tool failure")
-	for _, tc := range []struct {
-		name        string
-		err         error
-		panicValue  any
-		cancel      bool
-		wantMessage string
-	}{
-		{name: "success"},
-		{name: "error", err: toolErr, wantMessage: "tool failure"},
-		{name: "panic error", err: toolErr, panicValue: toolErr, wantMessage: "tool execution panic: tool failure"},
-		{name: "panic value", panicValue: "failure", wantMessage: "tool execution panic: failure"},
-		{name: "cancellation", err: context.Canceled, cancel: true, wantMessage: "context canceled"},
-	} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				type contextKey struct{}
-				var events []string
-				var tracedErr error
-				tracer := tracerFunc(func(ctx context.Context, call *message.FunctionCallContent, definition tool.Tool) (context.Context, func(error)) {
-					events = append(events, "start")
-					if call.CallID != "call-1" || call.Name != "test_tool" || call.Arguments != `{"value":"input"}` {
-						t.Errorf("unexpected traced call: %+v", call)
-					}
-					if definition.Name() != "test_tool" || definition.Description() != "Test tool" {
-						t.Errorf("unexpected traced definition: %q, %q", definition.Name(), definition.Description())
-					}
-					return context.WithValue(ctx, contextKey{}, "traced"), func(err error) {
-						events = append(events, "complete")
-						tracedErr = err
-					}
-				})
-				testTool := functool.MustNew(functool.Config{Name: "test_tool", Description: "Test tool"},
-					func(ctx context.Context, args struct {
-						Value string `json:"value"`
-					},
-					) (string, error) {
-						events = append(events, "tool")
-						if ctx.Value(contextKey{}) != "traced" || args.Value != "input" {
-							t.Error("tool did not receive the traced context and original arguments")
-						}
-						if tc.cancel {
-							cancel()
-						}
-						if tc.panicValue != nil {
-							panic(tc.panicValue)
-						}
-						return "result", tc.err
-					})
-				runner := &agenttest.Runner{
-					Responses: agenttest.NewResponseBuilder().
-						Add(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
-							&message.FunctionCallContent{CallID: "call-1", Name: "test_tool", Arguments: `{"value":"input"}`},
-						}}).
-						NewTurn().AddText("done").Build(),
-				}
-				a := agent.New(agent.ProviderConfig{
-					Run:         runner.Run,
-					Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{Tracer: tracer})},
-				}, agent.Config{Tools: []tool.Tool{testTool}})
-
-				response, err := a.RunText(ctx, "run", agent.Stream(stream)).Collect()
-				if tc.cancel {
-					if !errors.Is(err, context.Canceled) {
-						t.Fatalf("run error = %v, want cancellation", err)
-					}
-				} else if err != nil {
-					t.Fatal(err)
-				}
-				if !slices.Equal(events, []string{"start", "tool", "complete"}) {
-					t.Fatalf("tracing events = %v, want one start, invocation, and completion", events)
-				}
-				if tc.wantMessage == "" {
-					if tracedErr != nil {
-						t.Fatalf("traced error = %v, want nil", tracedErr)
-					}
-				} else if tracedErr == nil || tracedErr.Error() != tc.wantMessage {
-					t.Fatalf("traced error = %v, want %q", tracedErr, tc.wantMessage)
-				}
-				if tc.err != nil && !errors.Is(tracedErr, tc.err) {
-					t.Fatalf("traced error = %v, want original error %v", tracedErr, tc.err)
-				}
-				if !tc.cancel {
-					var result *message.FunctionResultContent
-					for _, msg := range response.Messages {
-						for _, content := range msg.Contents {
-							if value, ok := content.(*message.FunctionResultContent); ok {
-								result = value
-							}
-						}
-					}
-					if result == nil || result.CallID != "call-1" || result.Error != tracedErr {
-						t.Fatalf("tool result = %+v, want the original call ID and traced error %v", result, tracedErr)
-					}
-					if tracedErr == nil && result.Result != "result" {
-						t.Fatalf("tool result = %v, want result", result.Result)
-					}
-				}
-			})
-		}
-	}
-}
-
-func TestFunctionInvoking_WithTracer(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		parent  string
-		context string
-		config  string
-		clear   bool
-		want    string
-	}{
-		{name: "context tracer", context: "context", want: "context"},
-		{name: "replaced context tracer", parent: "parent", context: "child", want: "child"},
-		{name: "config takes precedence", context: "context", config: "config", want: "config"},
-		{name: "nil clears inherited tracer", parent: "parent", clear: true},
-		{name: "nil preserves config tracer", parent: "parent", clear: true, config: "config", want: "config"},
-		{name: "no tracer"},
-	} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
-				type contextKey struct{}
-				var events []string
-				newTracer := func(name string) toolautocall.Tracer {
-					if name == "" {
-						return nil
-					}
-					return tracerFunc(func(ctx context.Context, _ *message.FunctionCallContent, _ tool.Tool) (context.Context, func(error)) {
-						events = append(events, name+":start")
-						return context.WithValue(ctx, contextKey{}, name), func(err error) {
-							events = append(events, name+":complete")
-							if err != nil {
-								t.Errorf("traced error = %v, want nil", err)
-							}
-						}
-					})
-				}
-				ctx := t.Context()
-				if tc.parent != "" {
-					ctx = toolautocall.WithTracer(ctx, newTracer(tc.parent))
-				}
-				if tc.context != "" || tc.clear {
-					ctx = toolautocall.WithTracer(ctx, newTracer(tc.context))
-				}
-				var toolCalls int
-				testTool := functool.MustNew(functool.Config{Name: "test_tool"},
-					func(ctx context.Context, _ struct{}) (string, error) {
-						toolCalls++
-						if got, _ := ctx.Value(contextKey{}).(string); got != tc.want {
-							t.Errorf("tool context tracer = %q, want %q", got, tc.want)
-						}
-						return "result", nil
-					})
-				runner := &agenttest.Runner{
-					Responses: agenttest.NewResponseBuilder().
-						Add(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
-							&message.FunctionCallContent{CallID: "call-1", Name: "test_tool", Arguments: `{}`},
-						}}).
-						NewTurn().AddText("done").Build(),
-				}
-				a := agent.New(agent.ProviderConfig{
-					Run: runner.Run,
-					Middlewares: []agent.Middleware{
-						toolautocall.New(toolautocall.Config{Tracer: newTracer(tc.config)}),
-					},
-				}, agent.Config{Tools: []tool.Tool{testTool}})
-				if _, err := a.RunText(ctx, "run", agent.Stream(stream)).Collect(); err != nil {
-					t.Fatal(err)
-				}
-				if toolCalls != 1 {
-					t.Fatalf("tool calls = %d, want 1", toolCalls)
-				}
-				var wantEvents []string
-				if tc.want != "" {
-					wantEvents = []string{tc.want + ":start", tc.want + ":complete"}
-				}
-				if !slices.Equal(events, wantEvents) {
-					t.Errorf("tracing events = %v, want %v", events, wantEvents)
-				}
-			})
-		}
-	}
-}
-
-func TestFunctionInvoking_Tracer_Concurrent(t *testing.T) {
+func TestFunctionInvoking_ConcurrentFunctionHooks(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -242,12 +48,11 @@ func TestFunctionInvoking_Tracer_Concurrent(t *testing.T) {
 					err    error
 				}
 				completed := make(chan completion, 2)
-				tracer := tracerFunc(func(ctx context.Context, call *message.FunctionCallContent, _ tool.Tool) (context.Context, func(error)) {
-					callID := call.CallID
-					return context.WithValue(ctx, contextKey{}, callID), func(err error) {
-						completed <- completion{callID: callID, err: err}
-					}
-				})
+				hooks := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, call *agent.FunctionInvocationContext) (any, error) {
+					result, err := next(context.WithValue(ctx, contextKey{}, call.CallID))
+					completed <- completion{callID: call.CallID, err: err}
+					return result, err
+				}}
 				toolErr := errors.New("second call failed")
 				var started atomic.Int32
 				ready := make(chan struct{})
@@ -278,11 +83,11 @@ func TestFunctionInvoking_Tracer_Concurrent(t *testing.T) {
 				}
 				a := agent.New(agent.ProviderConfig{
 					Run: runner.Run,
-					Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{
+					RunLoop: toolautocall.New(toolautocall.Config{
 						AllowConcurrentInvocations: true,
-					})},
-				}, agent.Config{Tools: []tool.Tool{testTool}})
-				if _, err := a.RunText(toolautocall.WithTracer(t.Context(), tracer), "run", agent.Stream(stream)).Collect(); err != nil {
+					}),
+				}, agent.Config{Tools: []tool.Tool{testTool}, Middlewares: []agent.Middleware{hooks}})
+				if _, err := a.RunText(t.Context(), "run", agent.Stream(stream)).Collect(); err != nil {
 					t.Fatal(err)
 				}
 				if len(completed) != 2 {
@@ -377,7 +182,8 @@ func TestFunctionInvoking_ResponseConversationID(t *testing.T) {
 				opts = append(opts, agent.WithServiceID(tc.initialOptionID))
 			}
 			var results []*agent.ResponseUpdate
-			for update, err := range toolautocall.New(toolautocall.Config{}).Run(run, t.Context(), []*message.Message{message.NewText("lookup order")}, opts...) {
+			runLoop := toolautocall.New(toolautocall.Config{})(run)
+			for update, err := range runLoop(t.Context(), []*message.Message{message.NewText("lookup order")}, opts...) {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -431,7 +237,8 @@ func TestFunctionInvoking_HistoryFallbackPreservesAllMessages(t *testing.T) {
 		}
 	}
 	fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) { return "found", nil })
-	for _, err := range toolautocall.New(toolautocall.Config{}).Run(run, t.Context(), []*message.Message{message.NewText("hello")}, agent.WithTool(fn)) {
+	runLoop := toolautocall.New(toolautocall.Config{})(run)
+	for _, err := range runLoop(t.Context(), []*message.Message{message.NewText("hello")}, agent.WithTool(fn)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -475,22 +282,17 @@ func TestFunctionInvoking_InvocationIdentity(t *testing.T) {
 			},
 			) (string, error) {
 				handlerCalls.Add(1)
-				callID, ok := toolmiddleware.CallIDFromContext(ctx)
-				if !ok || callID != args.ID {
-					t.Errorf("handler call ID = %q, %v; want %q", callID, ok, args.ID)
-				}
-				if tc.wrap && ctx.Value(auditKey{}) != args.ID {
-					t.Errorf("wrapper context value = %v, want %q", ctx.Value(auditKey{}), args.ID)
+				if got := ctx.Value(auditKey{}); tc.wrap && got != args.ID {
+					t.Errorf("middleware call ID = %v, want %q", got, args.ID)
 				}
 				return args.ID, tc.toolError
 			})
-			observer := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+			observer := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 				wrapperCalls.Add(1)
-				callID, ok := toolmiddleware.CallIDFromContext(ctx)
-				if !ok || callID != invocation.CallID || invocation.Function != testTool {
-					t.Error("callback did not receive the original tool and invocation identity")
+				if invocation.Function != testTool {
+					t.Error("callback did not receive the original tool")
 				}
-				result, err := next(context.WithValue(ctx, auditKey{}, invocation.CallID), invocation)
+				result, err := next(context.WithValue(ctx, auditKey{}, invocation.CallID))
 				if result != invocation.CallID && err == nil {
 					t.Errorf("wrapper result = %v, want %q", result, invocation.CallID)
 				}
@@ -498,17 +300,19 @@ func TestFunctionInvoking_InvocationIdentity(t *testing.T) {
 					t.Errorf("wrapper error = %v, want %v", err, tc.toolError)
 				}
 				return result, err
-			})
-			inner := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+			}}
+
+			inner := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 				innerCalls.Add(1)
 				if ctx.Value(auditKey{}) != invocation.CallID {
 					t.Error("callbacks did not execute in registration order")
 				}
-				return next(ctx, invocation)
-			})
+				return next(ctx)
+			}}
+
 			checkProviderContext := func(ctx context.Context, _ []*message.Message, opts ...agent.Option) {
-				if callID, ok := toolmiddleware.CallIDFromContext(ctx); ok {
-					t.Errorf("call ID leaked to provider: %q", callID)
+				if id := ctx.Value(auditKey{}); id != nil {
+					t.Errorf("middleware call ID leaked to provider: %v", id)
 				}
 				if tc.additional && len(slices.Collect(agent.AllOptions(opts, agent.WithTool))) != 0 {
 					t.Error("additional tools leaked into provider options")
@@ -518,7 +322,9 @@ func TestFunctionInvoking_InvocationIdentity(t *testing.T) {
 				AddFunctionCall(firstID, "lookup", fmt.Sprintf(`{"id":%q}`, firstID)).
 				AddFunctionCall("call-2", "lookup", `{"id":"call-2"}`).
 				NewTurn(checkProviderContext).AddText("done").Build()}
-			cfg := toolautocall.Config{AllowConcurrentInvocations: tc.concurrent}
+			cfg := toolautocall.Config{
+				AllowConcurrentInvocations: tc.concurrent,
+			}
 			options := []agent.Option{agent.WithTool(testTool)}
 			if tc.additional {
 				cfg.AdditionalTools = []tool.Tool{testTool}
@@ -532,10 +338,10 @@ func TestFunctionInvoking_InvocationIdentity(t *testing.T) {
 			}
 			agentConfig := agent.Config{}
 			if tc.wrap {
-				agentConfig.FunctionMiddlewares = []agent.FunctionInvocationMiddleware{observer, inner}
+				agentConfig.Middlewares = []agent.Middleware{observer, inner}
 			}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(cfg)},
+				Run: runner.Run, RunLoop: toolautocall.New(cfg),
 			}, agentConfig)
 			updates := a.RunText(t.Context(), "start", options...)
 			var results []*message.FunctionResultContent
@@ -579,7 +385,6 @@ func TestFunctionInvoking_Termination(t *testing.T) {
 		source          string
 		concurrent      bool
 		shortCircuit    bool
-		replaceContext  bool
 		replaceFunction bool
 		after           bool
 		panic           bool
@@ -589,11 +394,9 @@ func TestFunctionInvoking_Termination(t *testing.T) {
 		{name: "success"},
 		{name: "concurrent success", concurrent: true},
 		{name: "short circuit", shortCircuit: true},
-		{name: "substituted context", replaceContext: true},
 		{name: "replaced function", replaceFunction: true},
 		{name: "error", toolErr: toolFailure},
 		{name: "after error", after: true, toolErr: toolFailure},
-		{name: "after copied context", after: true, replaceContext: true},
 		{name: "panic", panic: true, toolErr: toolFailure},
 		{name: "fail on first error", toolErr: toolFailure, maxErrors: new(0)},
 		{name: "concurrent error", concurrent: true, toolErr: toolFailure},
@@ -628,16 +431,12 @@ func TestFunctionInvoking_Termination(t *testing.T) {
 				replacement := functool.MustNew(functool.Config{Name: "Replacement"}, func(context.Context, struct{}) (string, error) {
 					return "replacement result", nil
 				})
-				middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 					if invocation.Terminate {
 						t.Error("termination leaked from another invocation")
 					}
 					if phase != 0 || invocation.Function.Name() != "First" {
-						return next(ctx, invocation)
-					}
-					if tc.replaceContext {
-						cloned := *invocation
-						invocation = &cloned
+						return next(ctx)
 					}
 					if tc.replaceFunction {
 						invocation.Function = replacement
@@ -648,12 +447,13 @@ func TestFunctionInvoking_Termination(t *testing.T) {
 					if tc.shortCircuit {
 						return "cached result", nil
 					}
-					result, err := next(ctx, invocation)
+					result, err := next(ctx)
 					if tc.after {
 						invocation.Terminate = true
 					}
 					return result, err
-				})
+				}}
+
 				providerCalls := 0
 				provider := func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
@@ -677,7 +477,7 @@ func TestFunctionInvoking_Termination(t *testing.T) {
 					AllowConcurrentInvocations:         tc.concurrent,
 					MaximumConsecutiveErrorsPerRequest: tc.maxErrors,
 				}
-				cfg := agent.Config{Tools: []tool.Tool{first, second}, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}}
+				cfg := agent.Config{Tools: []tool.Tool{first, second}, Middlewares: []agent.Middleware{middleware}}
 				switch tc.source {
 				case "additional":
 					autoCall.AdditionalTools = []tool.Tool{first}
@@ -692,7 +492,7 @@ func TestFunctionInvoking_Termination(t *testing.T) {
 					})}
 				}
 				a := agent.New(agent.ProviderConfig{
-					Run: provider, Middlewares: []agent.Middleware{toolautocall.New(autoCall)},
+					Run: provider, RunLoop: toolautocall.New(autoCall),
 				}, cfg)
 				session := &agent.Session{}
 				var runErr error
@@ -772,21 +572,23 @@ func TestFunctionInvoking_TerminationCanBeCleared(t *testing.T) {
 			fn := functool.MustNew(functool.Config{Name: "Lookup"}, func(context.Context, struct{}) (string, error) {
 				return "found", nil
 			})
-			outer := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
-				result, err := next(ctx, invocation)
+			outer := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				result, err := next(ctx)
 				invocation.Terminate = false
 				return result, err
-			})
-			inner := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+			}}
+
+			inner := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 				invocation.Terminate = true
-				return next(ctx, invocation)
-			})
+				return next(ctx)
+			}}
+
 			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().
 				AddFunctionCall("lookup", "Lookup", `{}`).
 				NewTurn().AddText("done").Build()}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-			}, agent.Config{Tools: []tool.Tool{fn}, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{outer, inner}})
+				Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{}),
+			}, agent.Config{Tools: []tool.Tool{fn}, Middlewares: []agent.Middleware{outer, inner}})
 			response, err := a.RunText(t.Context(), "lookup", agent.Stream(stream)).Collect()
 			if err != nil {
 				t.Fatal(err)
@@ -799,44 +601,55 @@ func TestFunctionInvoking_TerminationCanBeCleared(t *testing.T) {
 }
 
 func TestFunctionInvoking_NestedTerminationIsIsolated(t *testing.T) {
-	for _, managed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("providerManaged=%t", managed), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		managed     bool
+		innerCallID string
+	}{
+		{name: "autocall", innerCallID: "inner"},
+		{name: "provider-managed without ID", managed: true},
+		{name: "provider-managed with same ID as parent", managed: true, innerCallID: "outer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			innerTool := functool.MustNew(functool.Config{Name: "Inner"}, func(context.Context, struct{}) (string, error) {
 				return "inner result", nil
 			})
-			innerProvider := agent.ProviderConfig{ManagesToolExecution: managed}
-			if !managed {
-				innerProvider.Middlewares = []agent.Middleware{toolautocall.New(toolautocall.Config{})}
+			var innerProvider agent.ProviderConfig
+			if !tc.managed {
+				innerProvider.RunLoop = toolautocall.New(toolautocall.Config{})
 			}
 			innerProvider.Run = func(ctx context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 				return func(yield func(*agent.ResponseUpdate, error) bool) {
-					if managed {
+					if tc.managed {
 						fn, _ := agent.GetOption(opts, agent.WithTool)
-						_, err := fn.(tool.FuncTool).Call(agent.WithFuncCallID(ctx, "inner"), `{}`)
-						if err != nil {
+						call := agent.FunctionInvocationContext{Function: fn.(tool.FuncTool), CallID: tc.innerCallID, Arguments: `{}`}
+						if _, err := call.Invoke(ctx, opts); err != nil {
 							yield(nil, err)
+							return
+						}
+						if !call.Terminate {
+							t.Error("inner provider did not receive the termination request")
 						}
 						return
 					}
 					yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
-						&message.FunctionCallContent{CallID: "inner", Name: "Inner", Arguments: `{}`},
+						&message.FunctionCallContent{CallID: tc.innerCallID, Name: "Inner", Arguments: `{}`},
 					}}, nil)
 				}
 			}
 			inner := agent.New(innerProvider, agent.Config{
 				Tools: []tool.Tool{innerTool},
-				FunctionMiddlewares: []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				Middlewares: []agent.Middleware{agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+					if invocation.CallID != tc.innerCallID {
+						t.Errorf("inner middleware call ID = %q, want %q", invocation.CallID, tc.innerCallID)
+					}
 					invocation.Terminate = true
-					return next(ctx, invocation)
-				}},
+					return next(ctx)
+				}}},
 			})
 			outerTool := functool.MustNew(functool.Config{Name: "Outer"}, func(ctx context.Context, _ struct{}) (string, error) {
-				_, err := inner.RunText(ctx, "inner").Collect()
-				if managed {
-					if err == nil || !strings.Contains(err.Error(), "graceful tool termination is not supported") {
-						t.Fatalf("provider-managed termination error = %v", err)
-					}
-				} else if err != nil {
+				if _, err := inner.RunText(ctx, "inner").Collect(); err != nil {
+					t.Errorf("inner run failed: %v", err)
 					return "", err
 				}
 				return "outer result", nil
@@ -845,7 +658,7 @@ func TestFunctionInvoking_NestedTerminationIsIsolated(t *testing.T) {
 				AddFunctionCall("outer", "Outer", `{}`).
 				NewTurn().AddText("done").Build()}
 			outer := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{Tools: []tool.Tool{outerTool}})
 			response, err := outer.RunText(t.Context(), "outer").Collect()
 			if err != nil {
@@ -892,7 +705,8 @@ func TestFunctionInvoking_DoesNotInvokeServerHandledFunctionCalls(t *testing.T) 
 	}
 
 	var resp agent.Response
-	for update, err := range toolautocall.New(toolautocall.Config{}).Run(runner.Run, t.Context(), []*message.Message{message.NewText("hello")}, opts...) {
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for update, err := range runLoop(t.Context(), []*message.Message{message.NewText("hello")}, opts...) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -934,8 +748,8 @@ func TestFunctionInvoking_MarksProcessedFunctionCallsInformationalOnly(t *testin
 			Build(),
 	}
 
-	for _, err := range toolautocall.New(toolautocall.Config{}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.NewText("hello")},
 		agent.WithTool(testTool),
@@ -979,7 +793,8 @@ func TestFunctionInvoking_DoesNotMutateInputSliceBackingArrays(t *testing.T) {
 	optionBacking := options[:cap(options)]
 	optionBacking[2] = optionSentinel
 
-	for _, err := range toolautocall.New(toolautocall.Config{}).Run(runner.Run, t.Context(), messages, options...) {
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for _, err := range runLoop(t.Context(), messages, options...) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -992,50 +807,43 @@ func TestFunctionInvoking_DoesNotMutateInputSliceBackingArrays(t *testing.T) {
 	}
 }
 
+type providerToolOption struct{ tool.Tool }
+
+func (o providerToolOption) MAFValue() any { return o.Tool }
+
 func TestFunctionInvoking_PreparesOptionsForLastIteration(t *testing.T) {
-	var capturedTools []tool.Tool
-	var capturedToolModePresent bool
-
-	testTool := functool.MustNew(functool.Config{Name: "Func1"},
-		func(ctx context.Context, args struct{}) (string, error) {
-			return "ok", nil
+	fn := createFunc1()
+	function := agent.WithTool(fn)
+	schema := agent.WithTool(schemaOnlyTool{Tool: agenttest.NewTool("SchemaOnly", "schema-only")})
+	hosted := agent.WithTool(agenttest.NewTool("Hosted", "provider tool"))
+	providerOpt := providerToolOption{fn}
+	mode := agent.WithToolMode(tool.ToolModeAuto)
+	for _, tc := range []struct {
+		name       string
+		opts, want []agent.Option
+	}{
+		{"schema tools", []agent.Option{function, providerOpt, schema, mode}, []agent.Option{providerOpt}},
+		{"mixed tools", []agent.Option{function, hosted, mode, providerOpt, schema}, []agent.Option{hosted, mode, providerOpt}},
+		{"no schema tools", []agent.Option{mode, providerOpt}, []agent.Option{mode, providerOpt}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var final []agent.Option
+			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().
+				AddFunctionCall("call1", "Func1", `{}`).
+				NewTurn(func(_ context.Context, _ []*message.Message, opts ...agent.Option) {
+					final = slices.Clone(opts)
+				}).AddText("done").Build()}
+			run := toolautocall.New(toolautocall.Config{
+				MaximumIterationsPerRequest: new(1),
+				AdditionalTools:             []tool.Tool{fn},
+			})(runner.Run)
+			if _, err := agent.ResponseStream(run(t.Context(), nil, tc.opts...)).Collect(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(final, tc.want) {
+				t.Errorf("final options = %#v, want %#v", final, tc.want)
+			}
 		})
-	schemaTool := schemaOnlyTool{Tool: agenttest.NewTool("SchemaOnly", "schema-only")}
-
-	runner := &agenttest.Runner{
-		Responses: agenttest.NewResponseBuilder().
-			Add(&agent.ResponseUpdate{
-				Role: message.RoleAssistant,
-				Contents: []message.Content{
-					&message.FunctionCallContent{CallID: "call1", Name: "Func1", Arguments: `{}`},
-				},
-			}).
-			NewTurn(func(_ context.Context, _ []*message.Message, opts ...agent.Option) {
-				capturedTools = slices.Collect(agent.AllOptions(opts, agent.WithTool))
-				_, capturedToolModePresent = agent.GetOption(opts, agent.WithToolMode)
-			}).
-			AddText("done").
-			Build(),
-	}
-
-	for _, err := range toolautocall.New(toolautocall.Config{MaximumIterationsPerRequest: new(1)}).Run(
-		runner.Run,
-		t.Context(),
-		[]*message.Message{message.NewText("hello")},
-		agent.WithTool(testTool),
-		agent.WithTool(schemaTool),
-		agent.WithToolMode(tool.ToolModeRequired),
-	) {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	}
-
-	if len(capturedTools) != 0 {
-		t.Fatalf("expected no function declarations on last iteration request, got %d", len(capturedTools))
-	}
-	if capturedToolModePresent {
-		t.Fatal("expected tool mode to be cleared when function declarations are removed")
 	}
 }
 
@@ -1055,8 +863,8 @@ func TestFunctionInvoking_ResetsSpecificRequiredToolModeAfterFirstIteration(t *t
 			Build(),
 	}
 
-	for _, err := range toolautocall.New(toolautocall.Config{}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.NewText("hello")},
 		agent.WithTool(testTool),
@@ -1090,8 +898,8 @@ func TestFunctionInvoking_ZeroMaximumIterationsDisablesAutocall(t *testing.T) {
 		return "ok", nil
 	})
 
-	for _, err := range toolautocall.New(toolautocall.Config{MaximumIterationsPerRequest: new(0)}).Run(
-		next,
+	runLoop := toolautocall.New(toolautocall.Config{MaximumIterationsPerRequest: new(0)})(next)
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.NewText("hello")},
 		agent.WithTool(testTool),
@@ -1343,7 +1151,8 @@ func invokeAndAssert(t *testing.T, tools []tool.Tool, plan []*message.Message, e
 
 	// Collect all updates
 	var resp agent.Response
-	for update, err := range toolautocall.New(autocallOptions).Run(runner.Run, t.Context(), initialMessages, opts...) {
+	runLoop := toolautocall.New(autocallOptions)(runner.Run)
+	for update, err := range runLoop(t.Context(), initialMessages, opts...) {
 		if err != nil {
 			t.Fatalf("unexpected error during streaming: %v", err)
 		}
@@ -1403,7 +1212,8 @@ func TestFunctionInvoking_FunctionReturningFunctionResultContentWithMatchingCall
 
 	initialMessages := []*message.Message{message.NewText("hello")}
 	var resp agent.Response
-	for update, err := range toolautocall.New(toolautocall.Config{}).Run(runner.Run, t.Context(), initialMessages, opts...) {
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for update, err := range runLoop(t.Context(), initialMessages, opts...) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1479,7 +1289,8 @@ func TestFunctionInvoking_FunctionReturningFunctionResultContentWithMismatchedCa
 
 	initialMessages := []*message.Message{message.NewText("hello")}
 	var resp agent.Response
-	for update, err := range toolautocall.New(toolautocall.Config{}).Run(runner.Run, t.Context(), initialMessages, opts...) {
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for update, err := range runLoop(t.Context(), initialMessages, opts...) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1534,8 +1345,8 @@ func TestFunctionInvoking_NegativeMaximumIterationsReturnsError(t *testing.T) {
 	}
 
 	var got error
-	for _, err := range toolautocall.New(toolautocall.Config{MaximumIterationsPerRequest: new(-1)}).Run(
-		next,
+	runLoop := toolautocall.New(toolautocall.Config{MaximumIterationsPerRequest: new(-1)})(next)
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.NewText("hello")},
 	) {
@@ -1958,7 +1769,8 @@ func TestFunctionInvoking_ContinuesWithFailingCallsUntilMaximumConsecutiveErrors
 			}
 
 			var streamErr error
-			for _, err := range toolautocall.New(autocallOptions).Run(runner.Run, t.Context(), initialMessages, opts...) {
+			runLoop := toolautocall.New(autocallOptions)(runner.Run)
+			for _, err := range runLoop(t.Context(), initialMessages, opts...) {
 				if err != nil {
 					streamErr = err
 					break
@@ -2074,7 +1886,8 @@ func TestFunctionInvoking_CanFailOnFirstException(t *testing.T) {
 			}
 
 			var streamErr error
-			for _, err := range toolautocall.New(autocallOptions).Run(runner.Run, t.Context(), initialMessages, opts...) {
+			runLoop := toolautocall.New(autocallOptions)(runner.Run)
+			for _, err := range runLoop(t.Context(), initialMessages, opts...) {
 				if err != nil {
 					streamErr = err
 					break
@@ -2122,8 +1935,8 @@ func TestFunctionInvoking_SerialDoesNotCaptureErrorsAfterMaximumConsecutiveError
 
 	var streamErr error
 	var results []*message.FunctionResultContent
-	for update, err := range toolautocall.New(toolautocall.Config{MaximumConsecutiveErrorsPerRequest: new(0)}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{MaximumConsecutiveErrorsPerRequest: new(0)})(runner.Run)
+	for update, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.NewText("hello")},
 		opts...,
@@ -2397,7 +2210,8 @@ func TestFunctionInvoking_AllResponseMessagesReturned(t *testing.T) {
 	}
 
 	var resp agent.Response
-	for update, err := range toolautocall.New(toolautocall.Config{}).Run(runner.Run, t.Context(), initialMessages, opts...) {
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for update, err := range runLoop(t.Context(), initialMessages, opts...) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2532,7 +2346,8 @@ func TestFunctionInvoking_NextIterationIncludesAssistantFunctionCallMessage(t *t
 
 	initialMessages := []*message.Message{message.NewText("hello")}
 	var resp agent.Response
-	for update, err := range toolautocall.New(autocallConfig).Run(runner.Run, t.Context(), initialMessages, opts...) {
+	runLoop := toolautocall.New(autocallConfig)(runner.Run)
+	for update, err := range runLoop(t.Context(), initialMessages, opts...) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2552,9 +2367,6 @@ func TestFunctionInvoking_NextIterationIncludesAssistantFunctionCallMessage(t *t
 func TestMessageInjection_ToolInjectsMessageDuringFunctionLoop(t *testing.T) {
 	const injectedText = "injected follow-up from tool"
 	var secondTurnMessages []*message.Message
-	injection := &agent.MessageInjector{}
-	session := &agent.Session{}
-
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().
 		AddFunctionCall("call1", "Injecting", `{}`).
 		NewTurn(func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
@@ -2564,16 +2376,20 @@ func TestMessageInjection_ToolInjectsMessageDuringFunctionLoop(t *testing.T) {
 		Build()}
 	injectingTool := functool.MustNew(
 		functool.Config{Name: "Injecting", Description: "Injects a message"},
-		func(context.Context, struct{}) (string, error) {
-			if err := injection.EnqueueMessages(session, nil, message.NewText(injectedText)); err != nil {
+		func(ctx context.Context, _ struct{}) (string, error) {
+			session, ok := agent.SessionFromContext(ctx)
+			if !ok {
+				return "", errors.New("no session in tool context")
+			}
+			if err := session.EnqueueMessages(nil, message.NewText(injectedText)); err != nil {
 				return "", err
 			}
 			return "tool done", nil
 		},
 	)
-	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{NewID: func() string { return "" }}, []tool.Tool{injectingTool}, injection)
+	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{NewID: func() string { return "" }}, []tool.Tool{injectingTool})
 
-	response, err := injectingAgent.RunText(t.Context(), "start", agent.WithSession(session)).Collect()
+	response, err := injectingAgent.RunText(t.Context(), "start").Collect()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2591,13 +2407,12 @@ func TestMessageInjection_ToolInjectsMessageDuringFunctionLoop(t *testing.T) {
 func TestMessageInjection_ApprovedApprovalResponseInjectionIsForwarded(t *testing.T) {
 	const injectedText = "injected after approved tool"
 	var downstreamMessages []*message.Message
-	injection := &agent.MessageInjector{}
 	session := &agent.Session{}
 
 	injectingTool := tool.ApprovalRequiredFunc(functool.MustNew(
 		functool.Config{Name: "Injecting", Description: "Injects a message"},
 		func(context.Context, struct{}) (string, error) {
-			if err := injection.EnqueueMessages(session, message.NewText(injectedText)); err != nil {
+			if err := session.EnqueueMessages(message.NewText(injectedText)); err != nil {
 				return "", err
 			}
 			return "approved tool done", nil
@@ -2609,7 +2424,7 @@ func TestMessageInjection_ApprovedApprovalResponseInjectionIsForwarded(t *testin
 	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{
 		DisableApprovalResponseBinding: true,
 		NewID:                          func() string { return "" },
-	}, []tool.Tool{injectingTool}, injection)
+	}, []tool.Tool{injectingTool})
 
 	input := []*message.Message{
 		message.NewText("start"),
@@ -2628,17 +2443,16 @@ func TestMessageInjection_ApprovedApprovalResponseInjectionIsForwarded(t *testin
 
 func TestMessageInjection_IsIndependentFromToolAutoCallIterationLimit(t *testing.T) {
 	var calls int
-	injection := &agent.MessageInjector{}
 	session := &agent.Session{}
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(context.Context, []*message.Message, ...agent.Option) {
 		calls++
-		if err := injection.EnqueueMessages(session, message.NewText("first injected turn")); err != nil {
+		if err := session.EnqueueMessages(message.NewText("first injected turn")); err != nil {
 			t.Error(err)
 		}
 	}).AddText("first response").
 		NewTurn(func(context.Context, []*message.Message, ...agent.Option) {
 			calls++
-			if err := injection.EnqueueMessages(session, message.NewText("second injected turn")); err != nil {
+			if err := session.EnqueueMessages(message.NewText("second injected turn")); err != nil {
 				t.Error(err)
 			}
 		}).AddText("second response").
@@ -2649,7 +2463,7 @@ func TestMessageInjection_IsIndependentFromToolAutoCallIterationLimit(t *testing
 	injectingAgent := newMessageInjectingAgent(runner.Run, toolautocall.Config{
 		MaximumIterationsPerRequest: new(1),
 		NewID:                       func() string { return "" },
-	}, nil, injection)
+	}, nil)
 
 	if _, err := injectingAgent.RunText(t.Context(), "start", agent.WithSession(session)).Collect(); err != nil {
 		t.Fatal(err)
@@ -2659,13 +2473,13 @@ func TestMessageInjection_IsIndependentFromToolAutoCallIterationLimit(t *testing
 	}
 }
 
-func newMessageInjectingAgent(run agent.RunFunc, config toolautocall.Config, tools []tool.Tool, injection *agent.MessageInjector) *agent.Agent {
+func newMessageInjectingAgent(run agent.RunFunc, config toolautocall.Config, tools []tool.Tool) *agent.Agent {
 	return agent.New(agent.ProviderConfig{
-		Run:         run,
-		Middlewares: []agent.Middleware{toolautocall.New(config)},
+		Run:     run,
+		RunLoop: toolautocall.New(config),
 	}, agent.Config{
-		MessageInjector: injection,
-		Tools:           tools,
+		EnableMessageInjection: true,
+		Tools:                  tools,
 	})
 }
 
@@ -2726,11 +2540,11 @@ func TestFunctionInvoking_CancellationPreservesCompletedResults(t *testing.T) {
 						}, nil)
 					}
 				}
-				middleware := toolautocall.New(toolautocall.Config{IncludeDetailedErrors: true})
+				runLoop := toolautocall.New(toolautocall.Config{IncludeDetailedErrors: true})(provider)
 				var results []*message.FunctionResultContent
 				var runErr error
-				for update, err := range middleware.Run(
-					provider, ctx, []*message.Message{message.NewText("perform actions")}, agent.WithTool(effect), agent.Stream(stream),
+				for update, err := range runLoop(
+					ctx, []*message.Message{message.NewText("perform actions")}, agent.WithTool(effect), agent.Stream(stream),
 				) {
 					if update != nil {
 						if !stream && effects != 3 {
@@ -2781,8 +2595,8 @@ func TestFunctionInvoking_CancellationPreservesCompletedResults(t *testing.T) {
 					!strings.Contains(fmt.Sprint(results[3].Result), "not invoked") {
 					t.Errorf("skipped call was not reported as unexecuted: %+v", results[3])
 				}
-				response, err := agent.ResponseStream(middleware.Run(
-					provider, t.Context(), []*message.Message{message.NewText("resume")}, agent.WithTool(effect), agent.Stream(stream),
+				response, err := agent.ResponseStream(runLoop(
+					t.Context(), []*message.Message{message.NewText("resume")}, agent.WithTool(effect), agent.Stream(stream),
 				)).Collect()
 				if err != nil || response.String() != "done" || effects != 3 || providerCalls != 3 {
 					t.Fatalf("reuse: response=%v err=%v effects=%d providers=%d", response, err, effects, providerCalls)
@@ -2829,8 +2643,9 @@ func TestFunctionInvoking_ApprovedCancellationPreservesResults(t *testing.T) {
 			}
 			var results []*message.FunctionResultContent
 			var runErr error
-			for update, err := range toolautocall.New(toolautocall.Config{DisableApprovalResponseBinding: true}).Run(
-				provider, ctx, messages, agent.WithTool(effect), agent.Stream(stream),
+			runLoop := toolautocall.New(toolautocall.Config{DisableApprovalResponseBinding: true})(provider)
+			for update, err := range runLoop(
+				ctx, messages, agent.WithTool(effect), agent.Stream(stream),
 			) {
 				if update != nil {
 					for _, content := range update.Contents {
@@ -2898,11 +2713,11 @@ func TestFunctionInvoking_ProviderFailurePreservesUpdates(t *testing.T) {
 					yield(nil, providerErr)
 				}
 			}
-			middleware := toolautocall.New(toolautocall.Config{})
+			runLoop := toolautocall.New(toolautocall.Config{})(provider)
 			var response agent.Response
 			var runErr error
-			for update, err := range middleware.Run(
-				provider, t.Context(), []*message.Message{message.NewText("start")}, agent.WithTool(effect), agent.Stream(stream),
+			for update, err := range runLoop(
+				t.Context(), []*message.Message{message.NewText("start")}, agent.WithTool(effect), agent.Stream(stream),
 			) {
 				if update != nil && !stream && providerCalls != 2 {
 					t.Error("non-streaming run exposed updates before the loop stopped")
@@ -2928,8 +2743,8 @@ func TestFunctionInvoking_ProviderFailurePreservesUpdates(t *testing.T) {
 				}
 			}
 			providerCalls, toolCalls = 0, 0
-			collected, err := agent.ResponseStream(middleware.Run(
-				provider, t.Context(), []*message.Message{message.NewText("start")}, agent.WithTool(effect), agent.Stream(stream),
+			collected, err := agent.ResponseStream(runLoop(
+				t.Context(), []*message.Message{message.NewText("start")}, agent.WithTool(effect), agent.Stream(stream),
 			)).Collect()
 			if collected != nil || err != providerErr {
 				t.Fatalf("Collect returned %v/%v, want no response and the original error", collected, err)
@@ -3048,11 +2863,12 @@ func TestFunctionInvoking_RequestCancellation(t *testing.T) {
 					}
 					var runErr error
 					var results []*message.FunctionResultContent
-					for update, err := range toolautocall.New(toolautocall.Config{
+					runLoop := toolautocall.New(toolautocall.Config{
 						AllowConcurrentInvocations:  tc.concurrent,
 						MaximumIterationsPerRequest: tc.maxIterations,
-					}).Run(
-						provider, ctx, []*message.Message{message.NewText("Call both tools.")}, agent.WithTool(testTool), agent.Stream(stream)) {
+					})(provider)
+					for update, err := range runLoop(
+						ctx, []*message.Message{message.NewText("Call both tools.")}, agent.WithTool(testTool), agent.Stream(stream)) {
 						if err != nil {
 							runErr = err
 							break

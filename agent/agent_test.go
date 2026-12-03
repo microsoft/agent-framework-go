@@ -218,10 +218,12 @@ func TestFunctionInvocationMiddleware_Composition(t *testing.T) {
 		name      string
 		short     bool
 		replace   bool
+		direct    bool
 		toolError error
 	}{
 		{name: "arguments and result replacement"},
 		{name: "function replacement", replace: true},
+		{name: "direct replacement bypasses remaining hooks", replace: true, direct: true},
 		{name: "error propagation", toolError: toolFailure},
 		{name: "short circuit", short: true},
 	} {
@@ -250,7 +252,7 @@ func TestFunctionInvocationMiddleware_Composition(t *testing.T) {
 				}
 				return "replacement " + args.Value, tc.toolError
 			})
-			first := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+			first := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 				order = append(order, "first before")
 				if invocation.Function != fn || invocation.Arguments != `{"value":"original"}` || invocation.CallID != "" {
 					t.Errorf("unexpected direct invocation: %#v", invocation)
@@ -262,7 +264,10 @@ func TestFunctionInvocationMiddleware_Composition(t *testing.T) {
 					invocation.Function = replacement
 				}
 				invocation.Arguments = `{"value":"changed"}`
-				result, err := next(ctx, invocation)
+				if tc.direct {
+					return invocation.Function.Call(ctx, invocation.Arguments)
+				}
+				result, err := next(ctx)
 				order = append(order, "first after")
 				if tc.replace && invocation.Function != replacement {
 					t.Errorf("function restored before middleware returned: got %v, want replacement", invocation.Function)
@@ -271,16 +276,18 @@ func TestFunctionInvocationMiddleware_Composition(t *testing.T) {
 					return nil, err
 				}
 				return "wrapped " + result.(string), nil
-			})
-			second := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+			}}
+
+			second := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 				order = append(order, "second before")
-				if tc.replace {
-					t.Error("later middleware invoked for replacement")
+				if tc.replace && invocation.Function != replacement {
+					t.Error("later middleware did not receive the replacement")
 				}
-				result, err := next(ctx, invocation)
+				result, err := next(ctx)
 				order = append(order, "second after")
 				return result, err
-			})
+			}}
+
 			other := stubTool{name: "hosted"}
 			options := []agent.Option{agent.WithTool(fn), agent.WithTool(other), agent.WithTool(nil)}
 			provider := agent.NewContextProvider(agent.ContextProviderConfig{SourceID: "tools", Provide: func(context.Context, agent.InvokingContext) ([]*message.Message, []agent.Option, error) {
@@ -293,12 +300,12 @@ func TestFunctionInvocationMiddleware_Composition(t *testing.T) {
 				}
 			}
 			var runner agenttest.Runner
-			middlewares := []agent.FunctionInvocationMiddleware{first, nil, second}
+			middlewares := []agent.Middleware{first, nil, second}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
-				ContextProviders:    []agent.ContextProvider{provider},
-				FunctionMiddlewares: middlewares,
+				ContextProviders: []agent.ContextProvider{provider},
+				Middlewares:      middlewares,
 			})
 			// Registration owns a copy; later changes to the caller's slice must not affect it.
 			middlewares[0] = nil
@@ -325,7 +332,11 @@ func TestFunctionInvocationMiddleware_Composition(t *testing.T) {
 				wantOrder := []string{"first before", "second before", "tool", "second after", "first after"}
 				if tc.replace {
 					wantResult = "wrapped replacement changed"
-					wantOrder = []string{"first before", "replacement tool", "first after"}
+					wantOrder = []string{"first before", "second before", "replacement tool", "second after", "first after"}
+				}
+				if tc.direct {
+					wantResult = "replacement changed"
+					wantOrder = []string{"first before", "replacement tool"}
 				}
 				if tc.short {
 					wantResult = "cached"
@@ -345,60 +356,25 @@ func TestFunctionInvocationMiddleware_Composition(t *testing.T) {
 	}
 }
 
-func TestFunctionInvocationMiddleware_RejectsNilContinuationBeforeInnerMiddleware(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		nilInvoke  bool
-		wantErrMsg string
-	}{
-		{name: "nil invocation", nilInvoke: true, wantErrMsg: "agent: function invocation middleware called next with nil invocation"},
-		{name: "nil function", wantErrMsg: "agent: function invocation middleware called next with nil function"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
-				t.Fatal("original tool invoked despite invalid continuation")
-				return "", nil
-			})
-			innerCalled := false
-			outer := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
-				if tc.nilInvoke {
-					return next(ctx, nil)
-				}
-				invocation.Function = nil
-				return next(ctx, invocation)
-			})
-			inner := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
-				innerCalled = true
-				return next(ctx, invocation)
-			})
-			var runner agenttest.Runner
-			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
-			}, agent.Config{
-				RunOptions:          []agent.Option{agent.WithTool(fn)},
-				FunctionMiddlewares: []agent.FunctionInvocationMiddleware{outer, inner},
-			})
-			runner = agenttest.Runner{Responses: agenttest.NewResponseBuilder(nil).
-				AddFunctionCall("", "lookup", `{}`).
-				NewTurn(nil).AddText("done").Build()}
-			var results []*message.FunctionResultContent
-			for update, err := range a.RunText(t.Context(), "start") {
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, content := range update.Contents {
-					if result, ok := content.(*message.FunctionResultContent); ok {
-						results = append(results, result)
-					}
-				}
-			}
-			if innerCalled {
-				t.Error("inner middleware was invoked despite invalid continuation from outer middleware")
-			}
-			if len(results) != 1 || results[0].Error == nil || results[0].Error.Error() != tc.wantErrMsg {
-				t.Fatalf("results = %v, want one result with error %q", results, tc.wantErrMsg)
-			}
-		})
+func TestFunctionInvocationMiddleware_RejectsNilFunctionBeforeInnerMiddleware(t *testing.T) {
+	fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+		t.Fatal("original tool invoked despite nil replacement")
+		return "", nil
+	})
+	outer := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+		invocation.Function = nil
+		return next(ctx)
+	}}
+	inner := agent.Hooks{Function: func(func(context.Context) (any, error), context.Context, *agent.FunctionInvocationContext) (any, error) {
+		t.Fatal("inner middleware received a nil function")
+		return nil, nil
+	}}
+	runner := agenttest.Runner{Responses: agenttest.NewResponseBuilder().AddFunctionCall("", "lookup", `{}`).Build()}
+	a := agent.New(agent.ProviderConfig{
+		Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{MaximumConsecutiveErrorsPerRequest: new(0)}),
+	}, agent.Config{Tools: []tool.Tool{fn}, Middlewares: []agent.Middleware{outer, inner}})
+	if _, err := a.RunText(t.Context(), "start").Collect(); err == nil || err.Error() != "agent: function invocation middleware called next with nil function" {
+		t.Fatalf("unexpected error for nil replacement: %v", err)
 	}
 }
 
@@ -497,22 +473,20 @@ func TestNew_IgnoresNilMiddleware(t *testing.T) {
 		providerCalls++
 		return func(func(*agent.ResponseUpdate, error) bool) {}
 	}
-	agentMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	agentMiddleware := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		agentMiddlewareCalls++
 		return next(ctx, messages, options...)
-	})
-	providerMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	}}
+
+	providerMiddleware := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		providerMiddlewareCalls++
 		return next(ctx, messages, options...)
-	})
+	}}
 
-	a := agent.New(agent.ProviderConfig{
-		Run:         run,
-		Middlewares: []agent.Middleware{nil, providerMiddleware, nil},
-	}, agent.Config{
-		Middlewares: []agent.Middleware{nil, agentMiddleware, nil},
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
+		Middlewares: []agent.Middleware{nil, agentMiddleware, agent.Hooks{}, providerMiddleware, nil},
 	})
-	if _, err := a.RunText(t.Context(), "hello").Collect(); err != nil {
+	if _, err := a.RunText(t.Context(), "hello", agent.WithMiddleware(agent.Hooks{})).Collect(); err != nil {
 		t.Fatalf("RunText() error = %v", err)
 	}
 	if providerCalls != 1 || agentMiddlewareCalls != 1 || providerMiddlewareCalls != 1 {
@@ -1038,8 +1012,8 @@ func newAnonymousMiddlewarePortAgent(middlewares ...agent.Middleware) *agent.Age
 	}, agent.Config{Middlewares: middlewares})
 }
 
-func anonymousMiddlewareTrace(trace *[]string, name string) agent.Middleware {
-	return agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+func anonymousMiddlewareTrace(trace *[]string, name string) agent.RunHook {
+	return func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			*trace = append(*trace, name+"-Pre")
 			for update, err := range next(ctx, messages, options...) {
@@ -1049,15 +1023,15 @@ func anonymousMiddlewareTrace(trace *[]string, name string) agent.Middleware {
 			}
 			*trace = append(*trace, name+"-Post")
 		}
-	})
+	}
 }
 
 func TestAnonymousMiddleware_SharedFunctionRunsInBothModes(t *testing.T) {
 	calls := 0
-	a := newAnonymousMiddlewarePortAgent(agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	a := newAnonymousMiddlewarePortAgent(agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		calls++
 		return next(ctx, messages, options...)
-	}))
+	}})
 	messages := []*message.Message{message.NewText("Test message")}
 	session := agenttest.CreateSession()
 	if _, err := a.Run(t.Context(), messages, agent.WithSession(session)).Collect(); err != nil {
@@ -1078,10 +1052,10 @@ func TestAnonymousMiddleware_SharedFunctionRunsInBothModes(t *testing.T) {
 func testAnonymousMiddlewareForcedMode(t *testing.T, innerStream, outerStream bool) {
 	t.Helper()
 	called := false
-	a := newAnonymousMiddlewarePortAgent(agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	a := newAnonymousMiddlewarePortAgent(agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		called = true
 		return next(ctx, messages, append(slices.Clone(options), agent.Stream(innerStream))...)
-	}))
+	}})
 	response := a.Run(t.Context(), []*message.Message{message.NewText("Test message")},
 		agent.WithSession(agenttest.CreateSession()), agent.Stream(outerStream))
 	if outerStream {
@@ -1117,14 +1091,14 @@ func TestAnonymousMiddleware_NonStreamingCallbackSupportsStreamingRuns(t *testin
 
 func TestAnonymousMiddleware_UsesModeSpecificLogic(t *testing.T) {
 	var runCalled, streamingCalled bool
-	a := newAnonymousMiddlewarePortAgent(agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	a := newAnonymousMiddlewarePortAgent(agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		if stream, _ := agent.GetOption(options, agent.Stream); stream {
 			streamingCalled = true
 		} else {
 			runCalled = true
 		}
 		return next(ctx, messages, options...)
-	}))
+	}})
 	messages := []*message.Message{message.NewText("Test message")}
 	session := agenttest.CreateSession()
 	if _, err := a.Run(t.Context(), messages, agent.WithSession(session)).Collect(); err != nil {
@@ -1142,9 +1116,9 @@ func TestAnonymousMiddleware_UsesModeSpecificLogic(t *testing.T) {
 
 func TestAnonymousMiddleware_SharedFunctionPreservesError(t *testing.T) {
 	want := errors.New("Test exception")
-	a := newAnonymousMiddlewarePortAgent(agent.MiddlewareFunc(func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	a := newAnonymousMiddlewarePortAgent(agent.Hooks{Agent: func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return failRunFunc(want)(ctx, messages, options...)
-	}))
+	}})
 	if _, err := a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession())).Collect(); err != want {
 		t.Fatalf("error = %v, want original error %v", err, want)
 	}
@@ -1152,9 +1126,9 @@ func TestAnonymousMiddleware_SharedFunctionPreservesError(t *testing.T) {
 
 func TestAnonymousMiddleware_StreamingFunctionPreservesError(t *testing.T) {
 	want := errors.New("Test exception")
-	a := newAnonymousMiddlewarePortAgent(agent.MiddlewareFunc(func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	a := newAnonymousMiddlewarePortAgent(agent.Hooks{Agent: func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return failRunFunc(want)(ctx, messages, options...)
-	}))
+	}})
 	var got error
 	for _, err := range a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession()), agent.Stream(true)) {
 		if err != nil {
@@ -1171,7 +1145,7 @@ func TestAnonymousMiddleware_ContextValueRemainsScopedToRun(t *testing.T) {
 	type key struct{}
 	ctx := context.WithValue(t.Context(), key{}, 0)
 	captured := 0
-	middleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	middleware := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			ctx = context.WithValue(ctx, key{}, 42)
 			for update, err := range next(ctx, messages, options...) {
@@ -1181,7 +1155,8 @@ func TestAnonymousMiddleware_ContextValueRemainsScopedToRun(t *testing.T) {
 			}
 			captured = ctx.Value(key{}).(int)
 		}
-	})
+	}}
+
 	responses := agenttest.NewResponseBuilder(func(ctx context.Context, _ []*message.Message, _ ...agent.Option) {
 		if got := ctx.Value(key{}); got != 42 {
 			t.Errorf("provider context value = %v, want 42", got)
@@ -1203,9 +1178,9 @@ func TestAnonymousMiddleware_ContextValueRemainsScopedToRun(t *testing.T) {
 func TestAnonymousMiddleware_NestedOrder(t *testing.T) {
 	var trace []string
 	a := newAnonymousMiddlewarePortAgent(
-		anonymousMiddlewareTrace(&trace, "Inner"),
-		anonymousMiddlewareTrace(&trace, "Middle"),
-		anonymousMiddlewareTrace(&trace, "Outer"),
+		agent.Hooks{Agent: anonymousMiddlewareTrace(&trace, "Inner")},
+		agent.Hooks{Agent: anonymousMiddlewareTrace(&trace, "Middle")},
+		agent.Hooks{Agent: anonymousMiddlewareTrace(&trace, "Outer")},
 	)
 	if _, err := a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession())).Collect(); err != nil {
 		t.Fatal(err)
@@ -1219,17 +1194,20 @@ func TestAnonymousMiddleware_NestedOrder(t *testing.T) {
 func TestAnonymousMiddleware_MiddleErrorStopsOuterMiddleware(t *testing.T) {
 	want := errors.New("Middle middleware error")
 	outerExecuted, innerExecuted := false, false
-	outer := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	outer := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		outerExecuted = true
 		return next(ctx, messages, options...)
-	})
-	middle := agent.MiddlewareFunc(func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	}}
+
+	middle := agent.Hooks{Agent: func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return failRunFunc(want)(ctx, messages, options...)
-	})
-	inner := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	}}
+
+	inner := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		innerExecuted = true
 		return next(ctx, messages, options...)
-	})
+	}}
+
 	a := newAnonymousMiddlewarePortAgent(inner, middle, outer)
 	_, err := a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession())).Collect()
 	if err != want || !innerExecuted || outerExecuted {
@@ -1239,12 +1217,14 @@ func TestAnonymousMiddleware_MiddleErrorStopsOuterMiddleware(t *testing.T) {
 
 func TestAnonymousMiddleware_NestedStreamingErrorIsPreserved(t *testing.T) {
 	want := errors.New("Streaming middleware error")
-	outer := agent.MiddlewareFunc(func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	outer := agent.Hooks{Agent: func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return failRunFunc(want)(ctx, messages, options...)
-	})
-	inner := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	}}
+
+	inner := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return next(ctx, messages, options...)
-	})
+	}}
+
 	a := newAnonymousMiddlewarePortAgent(inner, outer)
 	var got error
 	for _, err := range a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession()), agent.Stream(true)) {
@@ -1260,7 +1240,7 @@ func TestAnonymousMiddleware_NestedStreamingErrorIsPreserved(t *testing.T) {
 
 func TestAnonymousMiddleware_RegistrationOrder(t *testing.T) {
 	var trace []string
-	a := newAnonymousMiddlewarePortAgent(anonymousMiddlewareTrace(&trace, "First"), anonymousMiddlewareTrace(&trace, "Second"))
+	a := newAnonymousMiddlewarePortAgent(agent.Hooks{Agent: anonymousMiddlewareTrace(&trace, "First")}, agent.Hooks{Agent: anonymousMiddlewareTrace(&trace, "Second")})
 	if _, err := a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession())).Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -1273,15 +1253,17 @@ func TestAnonymousMiddleware_RegistrationOrder(t *testing.T) {
 func TestAnonymousMiddleware_ModifiedMessagesReachFollowingMiddleware(t *testing.T) {
 	var capturedMessages []*message.Message
 	var capturedOptions []agent.Option
-	modify := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	modify := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		added := message.NewText("Added by first middleware")
 		added.Role = message.RoleSystem
 		return next(ctx, append(slices.Clone(messages), added), slices.Clone(options)...)
-	})
-	capture := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	}}
+
+	capture := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		capturedMessages, capturedOptions = messages, options
 		return next(ctx, messages, options...)
-	})
+	}}
+
 	a := newAnonymousMiddlewarePortAgent(modify, capture)
 	if _, err := a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession())).Collect(); err != nil {
 		t.Fatal(err)
@@ -1297,7 +1279,7 @@ func TestAnonymousMiddleware_ModifiedMessagesReachFollowingMiddleware(t *testing
 func TestAnonymousMiddleware_OuterMiddlewareObservesInnerError(t *testing.T) {
 	want := errors.New("Test exception from middleware")
 	var trace []string
-	first := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	first := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			trace = append(trace, "First-Pre")
 			for update, err := range next(ctx, messages, options...) {
@@ -1312,11 +1294,13 @@ func TestAnonymousMiddleware_OuterMiddlewareObservesInnerError(t *testing.T) {
 			}
 			trace = append(trace, "First-Post-Success")
 		}
-	})
-	second := agent.MiddlewareFunc(func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	}}
+
+	second := agent.Hooks{Agent: func(_ agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		trace = append(trace, "Second-Pre")
 		return failRunFunc(want)(ctx, messages, options...)
-	})
+	}}
+
 	a := newAnonymousMiddlewarePortAgent(first, second)
 	_, err := a.Run(t.Context(), []*message.Message{message.NewText("Test message")}, agent.WithSession(agenttest.CreateSession())).Collect()
 	expectedTrace := []string{"First-Pre", "Second-Pre", "First-Post-Exception"}
@@ -1329,10 +1313,11 @@ func TestAnonymousMiddleware_CancellationReachesEveryLayer(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var captured []context.Context
-	capture := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	capture := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		captured = append(captured, ctx)
 		return next(ctx, messages, options...)
-	})
+	}}
+
 	run := func(ctx context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		if ctx.Err() != context.Canceled {
 			t.Error("provider did not receive canceled context")
@@ -1357,7 +1342,7 @@ func TestAgent_ConfiguredMiddlewareHasCurrentAgentAndSessionInBothModes(t *testi
 	session := agenttest.CreateSession()
 	seen := map[bool]bool{}
 	var a *agent.Agent
-	middleware := agent.MiddlewareFunc(func(_ agent.RunFunc, ctx context.Context, _ []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	middleware := agent.Hooks{Agent: func(_ agent.RunFunc, ctx context.Context, _ []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		if current, ok := agent.AgentFromContext(ctx); !ok || current != a {
 			t.Errorf("current agent = (%p, %v), want %p", current, ok, a)
 		}
@@ -1367,7 +1352,8 @@ func TestAgent_ConfiguredMiddlewareHasCurrentAgentAndSessionInBothModes(t *testi
 		stream, _ := agent.GetOption(options, agent.Stream)
 		seen[stream] = true
 		return func(func(*agent.ResponseUpdate, error) bool) {}
-	})
+	}}
+
 	a = newAnonymousMiddlewarePortAgent(middleware)
 	if _, err := a.RunText(t.Context(), "Input message", agent.WithSession(session)).Collect(); err != nil {
 		t.Fatal(err)
@@ -1385,14 +1371,14 @@ func TestAgent_ConfiguredMiddlewareHasCurrentAgentAndSessionInBothModes(t *testi
 func TestAnonymousMiddleware_SeparateLogicPreservesLayerOrder(t *testing.T) {
 	var trace []string
 	layer := func(name string) agent.Middleware {
-		return agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		return agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			mode := "Run"
 			if stream, _ := agent.GetOption(options, agent.Stream); stream {
 				mode = "Streaming"
 			}
 			trace = append(trace, name+"-"+mode)
 			return next(ctx, messages, options...)
-		})
+		}}
 	}
 	a := newAnonymousMiddlewarePortAgent(layer("Middle"), layer("Outer"))
 	messages := []*message.Message{message.NewText("Test message")}
@@ -1419,13 +1405,13 @@ func TestAnonymousMiddleware_SeparateLogicPreservesLayerOrder(t *testing.T) {
 func TestAnonymousMiddleware_SeparateLogicPreservesEntryAndExitOrder(t *testing.T) {
 	var runTrace, streamingTrace []string
 	layer := func(name string) agent.Middleware {
-		return agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		return agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			mode, trace := "Run", &runTrace
 			if stream, _ := agent.GetOption(options, agent.Stream); stream {
 				mode, trace = "Streaming", &streamingTrace
 			}
-			return anonymousMiddlewareTrace(trace, name+"-"+mode).Run(next, ctx, messages, options...)
-		})
+			return anonymousMiddlewareTrace(trace, name+"-"+mode)(next, ctx, messages, options...)
+		}}
 	}
 	a := newAnonymousMiddlewarePortAgent(layer("First"), layer("Second"))
 	messages := []*message.Message{message.NewText("Test message")}
@@ -1566,20 +1552,60 @@ func TestAgent_CreateSession_UsesConfiguredServiceID(t *testing.T) {
 	}
 }
 
-func TestAgent_MessageInjectionRunsInsideProviderMiddleware(t *testing.T) {
-	injection := &agent.MessageInjector{}
-	session := &agent.Session{}
-	var providerMiddlewareCalls int
-	var calls [][]string
-	run := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
-		texts := make([]string, 0, len(messages))
-		for _, msg := range messages {
-			texts = append(texts, msg.String())
+func TestAgent_RunLoopRejectsNilRun(t *testing.T) {
+	a := agent.New(agent.ProviderConfig{
+		Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			t.Fatal("provider called after RunLoop returned nil")
+			return nil
+		},
+		RunLoop: func(agent.RunFunc) agent.RunFunc { return nil },
+	}, agent.Config{})
+
+	_, err := a.RunText(t.Context(), "hello").Collect()
+	if err == nil || !strings.Contains(err.Error(), "RunLoop returned a nil run function") {
+		t.Fatalf("RunText error = %v, want nil RunLoop result error", err)
+	}
+}
+
+func TestAgent_RunLoopMessageSources(t *testing.T) {
+	added := message.NewText("from loop")
+	source := message.Source{Type: agent.SourceTypeContextProvider, ID: "context"}
+	tagged := message.NewText("already tagged").WithSource(source)
+	var outgoing []*message.Message
+	runLoop := func(call agent.RunFunc) agent.RunFunc {
+		return func(ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			outgoing = append(slices.Clone(messages), added, tagged)
+			return call(ctx, outgoing, opts...)
 		}
-		calls = append(calls, texts)
+	}
+	check := func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
+		var got []message.Source
+		for _, msg := range messages {
+			got = append(got, msg.Source)
+		}
+		if want := []message.Source{{}, {Type: agent.SourceTypeMiddleware}, source}; !slices.Equal(got, want) {
+			t.Errorf("provider message sources = %v, want %v", got, want)
+		}
+	}
+	runner := agenttest.Runner{Responses: agenttest.NewResponseBuilder(check).AddText("done").Build()}
+	a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: runLoop}, agent.Config{})
+	if _, err := a.RunText(t.Context(), "input").Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if outgoing[1] != added || added.Source != (message.Source{}) {
+		t.Fatal("source attribution modified the loop's messages")
+	}
+}
+
+func TestAgent_MessageInjectionRunsInsideProviderLoop(t *testing.T) {
+	session := &agent.Session{}
+	var loopCalls int
+	var calls, observed [][]string
+	run := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		calls = append(calls, messageStrings(messages))
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			if len(calls) == 1 {
-				if err := injection.EnqueueMessages(session, message.NewText("during run")); err != nil {
+				if err := session.EnqueueMessages(message.NewText("during run")); err != nil {
 					yield(nil, err)
 					return
 				}
@@ -1591,23 +1617,30 @@ func TestAgent_MessageInjectionRunsInsideProviderMiddleware(t *testing.T) {
 			}}, nil)
 		}
 	}
-	providerMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
-		providerMiddlewareCalls++
+	runLoop := func(call agent.RunFunc) agent.RunFunc {
+		return func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			loopCalls++
+			return call(ctx, messages, options...)
+		}
+	}
+	observe := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		observed = append(observed, messageStrings(messages))
 		return next(ctx, messages, options...)
-	})
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{providerMiddleware}}, agent.Config{
-		MessageInjector:                         injection,
+	}}
+
+	a := agent.New(agent.ProviderConfig{Run: run, RunLoop: runLoop}, agent.Config{
+		EnableMessageInjection:                  true,
 		RequirePerServiceCallHistoryPersistence: true,
 	})
-	if err := injection.EnqueueMessages(session, message.NewText("before run")); err != nil {
+	if err := session.EnqueueMessages(message.NewText("before run")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.RunText(t.Context(), "original", agent.WithSession(session)).Collect(); err != nil {
+	if _, err := a.RunText(t.Context(), "original", agent.WithSession(session), agent.WithMiddleware(observe)).Collect(); err != nil {
 		t.Fatal(err)
 	}
 
-	if providerMiddlewareCalls != 1 {
-		t.Fatalf("provider middleware calls = %d, want 1", providerMiddlewareCalls)
+	if loopCalls != 1 {
+		t.Fatalf("provider loop calls = %d, want 1", loopCalls)
 	}
 	if len(calls) != 2 {
 		t.Fatalf("provider calls = %d, want 2", len(calls))
@@ -1617,6 +1650,9 @@ func TestAgent_MessageInjectionRunsInsideProviderMiddleware(t *testing.T) {
 	}
 	if want := []string{"original", "before run", "working", "during run"}; !slices.Equal(calls[1], want) {
 		t.Fatalf("second provider messages = %v, want %v", calls[1], want)
+	}
+	if !slices.EqualFunc(observed, calls, slices.Equal[[]string]) {
+		t.Fatalf("per-call middleware saw %q, provider received %q", observed, calls)
 	}
 }
 
@@ -1643,7 +1679,7 @@ func TestAgent_PerServiceCallHistory_FunctionLoop(t *testing.T) {
 					return "found", nil
 				})
 				a := agent.New(agent.ProviderConfig{
-					Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+					RunLoop: toolautocall.New(toolautocall.Config{}),
 					Run: func(_ context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 						return func(yield func(*agent.ResponseUpdate, error) bool) {
 							calls++
@@ -1726,7 +1762,6 @@ func TestAgent_MessageInjection_HistoryPersistenceAndFinalResponse(t *testing.T)
 	for _, perCall := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("per-call=%t/stream=%t", perCall, stream), func(t *testing.T) {
-				injection := &agent.MessageInjector{}
 				session := &agent.Session{}
 				var calls int
 				usage := &message.UsageContent{Details: message.UsageDetails{InputTokenCount: 2, AdditionalCounts: map[string]int64{"custom": 3}}}
@@ -1734,7 +1769,7 @@ func TestAgent_MessageInjection_HistoryPersistenceAndFinalResponse(t *testing.T)
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
 						calls++
 						if calls == 1 {
-							if err := injection.EnqueueMessages(session, message.NewText("injected")); err != nil {
+							if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 								t.Fatal(err)
 							}
 						} else {
@@ -1751,7 +1786,7 @@ func TestAgent_MessageInjection_HistoryPersistenceAndFinalResponse(t *testing.T)
 							Contents: message.Contents{&message.TextContent{Text: fmt.Sprintf("reply-%d", calls)}, usage},
 						}, nil)
 					}
-				}}, agent.Config{MessageInjector: injection, RequirePerServiceCallHistoryPersistence: perCall})
+				}}, agent.Config{EnableMessageInjection: true, RequirePerServiceCallHistoryPersistence: perCall})
 				response, err := a.RunText(t.Context(), "original", agent.WithSession(session), agent.Stream(stream)).Collect()
 				if err != nil {
 					t.Fatal(err)
@@ -1778,14 +1813,13 @@ func TestAgent_MessageInjection_HistoryPersistenceAndFinalResponse(t *testing.T)
 }
 
 func TestAgent_MessageInjection_NonStreamingUsesFinalConversationID(t *testing.T) {
-	injection := &agent.MessageInjector{}
 	session := &agent.Session{}
 	var calls int
 	a := agent.New(agent.ProviderConfig{Run: func(_ context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			calls++
 			if calls == 1 {
-				if err := injection.EnqueueMessages(session, message.NewText("injected")); err != nil {
+				if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 					t.Fatal(err)
 				}
 				yield(&agent.ResponseUpdate{ConversationID: new("conversation-first"), Contents: message.Contents{&message.TextContent{Text: "first"}}}, nil)
@@ -1796,7 +1830,7 @@ func TestAgent_MessageInjection_NonStreamingUsesFinalConversationID(t *testing.T
 			}
 			yield(&agent.ResponseUpdate{Contents: message.Contents{&message.TextContent{Text: "final"}}}, nil)
 		}
-	}}, agent.Config{MessageInjector: injection})
+	}}, agent.Config{EnableMessageInjection: true})
 	response, err := a.RunText(t.Context(), "start", agent.WithSession(session)).Collect()
 	if err != nil {
 		t.Fatal(err)
@@ -1836,7 +1870,7 @@ func TestAgent_PerServiceCallHistory_PauseAndFailure(t *testing.T) {
 			var calls, closed int
 			fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) { return "found", nil })
 			a := agent.New(agent.ProviderConfig{
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 				Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
 						calls++
@@ -1919,7 +1953,7 @@ func TestAgent_PerServiceCallHistory_RealConversationID(t *testing.T) {
 					return "found", nil
 				})
 				a := agent.New(agent.ProviderConfig{
-					Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+					RunLoop: toolautocall.New(toolautocall.Config{}),
 					Run: func(_ context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 						return func(yield func(*agent.ResponseUpdate, error) bool) {
 							calls++
@@ -2031,7 +2065,7 @@ func TestAgent_PerServiceCallHistory_ApprovalRoundTrip(t *testing.T) {
 				return "found", nil
 			}))
 			a := agent.New(agent.ProviderConfig{
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 				Run: func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
 						calls++
@@ -2116,7 +2150,7 @@ func TestAgent_PerServiceCallHistory_BackgroundAndContinuation(t *testing.T) {
 				opts := []agent.Option{agent.WithSession(session), agent.Stream(stream)}
 				messages := []*message.Message{message.NewText("start")}
 				if continuation {
-					opts = append(opts, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "response-1")))
+					opts = append(opts, agent.WithContinuationToken("response-1"))
 					messages = nil
 				} else {
 					opts = append(opts, agent.AllowBackgroundResponses(true))
@@ -2148,7 +2182,7 @@ func TestAgent_PerServiceCallHistory_AbandonedStreamWithContinuationToken(t *tes
 				return func(yield func(*agent.ResponseUpdate, error) bool) {
 					update := &agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "partial"}}}
 					if withToken {
-						update.ContinuationToken = agenttest.NewContinuationToken(t, "response-1")
+						update.ContinuationToken = "response-1"
 					}
 					yield(update, nil)
 				}
@@ -2159,12 +2193,8 @@ func TestAgent_PerServiceCallHistory_AbandonedStreamWithContinuationToken(t *tes
 				}
 				break
 			}
-			want := 1
-			if withToken {
-				want = 0
-			}
-			if len(stored) != want {
-				t.Fatalf("stored %d request sets, want %d: the resumed run persists inputs once a token was handed out", len(stored), want)
+			if len(stored) != 1 || !slices.Equal(messageStrings(stored[0]), []string{"start"}) {
+				t.Fatalf("per-call history did not retain the interrupted call's inputs: %v", stored)
 			}
 		})
 	}
@@ -2183,7 +2213,7 @@ func TestAgent_PerServiceCallHistory_EarlyExitAfterToolUpdate(t *testing.T) {
 		return "found", nil
 	}))
 	a := agent.New(agent.ProviderConfig{
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 		Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
 				yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
@@ -2262,7 +2292,6 @@ func TestAgent_PerServiceCallHistory_ContextProviderEnablesBackgroundPersistence
 func TestAgent_PerServiceCallHistory_AbandonedStreamWithInjectedMessages(t *testing.T) {
 	for _, background := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background=%t", background), func(t *testing.T) {
-			injector := &agent.MessageInjector{}
 			session := &agent.Session{}
 			var stored [][]*message.Message
 			history := agent.NewHistoryProvider(agent.HistoryProviderConfig{
@@ -2278,10 +2307,10 @@ func TestAgent_PerServiceCallHistory_AbandonedStreamWithInjectedMessages(t *test
 				}
 			}}, agent.Config{
 				HistoryProvider:                         history,
-				MessageInjector:                         injector,
+				EnableMessageInjection:                  true,
 				RequirePerServiceCallHistoryPersistence: true,
 			})
-			if err := injector.EnqueueMessages(session, message.NewText("injected")); err != nil {
+			if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 				t.Fatal(err)
 			}
 			for _, err := range a.RunText(t.Context(), "start", agent.WithSession(session), agent.Stream(true), agent.AllowBackgroundResponses(background)) {
@@ -2415,7 +2444,7 @@ func TestAgent_PerServiceCallHistory_StreamingUsesInitialSimulationMode(t *testi
 			opts := []agent.Option{agent.WithSession(session), agent.Stream(true), agent.AllowBackgroundResponses(tc.background)}
 			messages := []*message.Message{message.NewText("start")}
 			if tc.continuation {
-				opts = append(opts, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "response-1")))
+				opts = append(opts, agent.WithContinuationToken("response-1"))
 				messages = nil
 			}
 			var updates []*agent.ResponseUpdate
@@ -2516,7 +2545,7 @@ func TestAgent_RunTextRejectsBlankMessage(t *testing.T) {
 
 func TestAgent_Run_AppliesAuthorAttributionAfterProviderMiddleware(t *testing.T) {
 	var observed bool
-	middleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	middleware := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			for update, err := range next(ctx, messages, options...) {
 				if update != nil {
@@ -2530,15 +2559,17 @@ func TestAgent_Run_AppliesAuthorAttributionAfterProviderMiddleware(t *testing.T)
 				}
 			}
 		}
-	})
+	}}
+
 	run := func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, Middlewares: []agent.Middleware{middleware}}, agent.Config{
-		ID:   "test-agent",
-		Name: "Test Agent",
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
+		ID:          "test-agent",
+		Name:        "Test Agent",
+		Middlewares: []agent.Middleware{middleware},
 	})
 
 	for update, err := range a.RunText(t.Context(), "hello") {
@@ -2654,7 +2685,7 @@ func TestAgent_Run_DoesNotMutateInputOptionBackingArray(t *testing.T) {
 
 func TestAgent_Run_RejectsMessagesWithContinuationToken(t *testing.T) {
 	var runner agenttest.Runner
-	token := agenttest.NewContinuationToken(t, "token-123")
+	token := "token-123"
 	a := agent.New(agent.ProviderConfig{
 		CreateSession: func(context.Context, *agent.Session, ...agent.Option) error {
 			t.Fatal("created a session for invalid resume arguments")
@@ -2668,30 +2699,6 @@ func TestAgent_Run_RejectsMessagesWithContinuationToken(t *testing.T) {
 	}
 	if err.Error() != "messages are not allowed when continuing a background response using a continuation token" {
 		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestAgent_Run_RejectsRawContinuationToken(t *testing.T) {
-	runCalled := false
-	runFn := func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
-		runCalled = true
-		return func(yield func(*agent.ResponseUpdate, error) bool) {}
-	}
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{ID: "test-agent", Name: "test-agent"})
-
-	session := &agent.Session{}
-	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken("raw-token")).Collect()
-	if err == nil {
-		t.Fatal("expected error for raw continuation token")
-	}
-	if err.Error() != "continuation token is not a valid agent continuation token" {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if runCalled {
-		t.Fatal("expected run function not to be called")
-	}
-	if *session != (agent.Session{}) {
-		t.Fatal("invalid continuation initialized the supplied session")
 	}
 }
 
@@ -2867,14 +2874,14 @@ func TestAgent_InitializesSessionBeforeCallbacks(t *testing.T) {
 				}
 			} else {
 				cfg.Middlewares = []agent.Middleware{
-					agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+					agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 						session, ok := agent.GetOption(options, agent.WithSession)
 						if !ok || session == nil {
 							t.Fatal("middleware did not receive a session")
 						}
 						checkSession(session)
 						return next(ctx, messages, options...)
-					}),
+					}},
 				}
 			}
 			var provided agent.Session
@@ -3097,7 +3104,7 @@ func TestAgent_Run_InvokesSingleContextMiddleware(t *testing.T) {
 		}
 	}
 
-	a := newGenericTestAgent(runFn, []agent.Middleware{mw})
+	a := newGenericTestAgent(runFn, []agent.Middleware{agent.Hooks{Agent: mw.Run}})
 
 	ctx := t.Context()
 	session := agenttest.CreateSession()
@@ -3126,11 +3133,11 @@ func TestAgent_Run_InvokesSingleContextMiddleware(t *testing.T) {
 func TestAgent_Run_MarksMiddlewareAddedMessagesWithSource(t *testing.T) {
 	added := message.NewText("middleware")
 	var middlewareMessages []*message.Message
-	mw := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	mw := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		messages = append(slices.Clone(messages), added)
 		middlewareMessages = messages
 		return next(ctx, messages, opts...)
-	})
+	}}
 
 	var capturedMessages []*message.Message
 	runFn := func(_ context.Context, msgs []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -3164,10 +3171,10 @@ func TestAgent_Run_PreservesMiddlewareAddedMessagesWithSource(t *testing.T) {
 	source := message.Source{Type: agent.SourceTypeContextProvider, ID: "ctx"}
 	added := message.NewText("context")
 	added.Source = source
-	mw := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	mw := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		messages = append(slices.Clone(messages), added)
 		return next(ctx, messages, opts...)
-	})
+	}}
 
 	var capturedMessages []*message.Message
 	runFn := func(_ context.Context, msgs []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -3201,7 +3208,7 @@ func TestAgent_Run_ContextMiddlewareReceivesSession(t *testing.T) {
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: "response"}}}, nil)
 		}
 	}
-	a := newGenericTestAgent(runFn, []agent.Middleware{mw})
+	a := newGenericTestAgent(runFn, []agent.Middleware{agent.Hooks{Agent: mw.Run}})
 
 	ctx := t.Context()
 	session := agenttest.CreateSession()
@@ -3222,7 +3229,8 @@ func TestAgent_Run_ContextMiddlewareCanFailBeforeInvokingNext(t *testing.T) {
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: "response"}}}, nil)
 		}
 	}
-	a := newGenericTestAgent(runFn, []agent.Middleware{&errorMiddleware{err: middlewareErr}})
+	mw := &errorMiddleware{err: middlewareErr}
+	a := newGenericTestAgent(runFn, []agent.Middleware{agent.Hooks{Agent: mw.Run}})
 
 	ctx := t.Context()
 	_, err := a.RunText(ctx, "test", agent.WithSession(agenttest.CreateSession())).Collect()
@@ -3234,7 +3242,7 @@ func TestAgent_Run_ContextMiddlewareCanFailBeforeInvokingNext(t *testing.T) {
 func TestAgent_Run_MiddlewareObservesRunFailure(t *testing.T) {
 	runErr := errors.New("run failed")
 	tracker := &trackingMiddleware{}
-	a := newGenericTestAgent(failRunFunc(runErr), []agent.Middleware{tracker})
+	a := newGenericTestAgent(failRunFunc(runErr), []agent.Middleware{agent.Hooks{Agent: tracker.Run}})
 
 	ctx := t.Context()
 	_, err := a.RunText(ctx, "test", agent.WithSession(agenttest.CreateSession())).Collect()
@@ -3506,7 +3514,78 @@ func TestAgent_Run_ContextProviders_SkipWithContinuationToken(t *testing.T) {
 	}
 }
 
-func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *testing.T) {
+func TestCallMiddleware_ObservesInterruptedAndResumedStreams(t *testing.T) {
+	type turn struct{ Prompt, Answer string }
+	session := &agent.Session{}
+	var token string
+	var provided, registered int
+	recorder := agent.NewContextProvider(agent.ContextProviderConfig{
+		SourceID: "recorder",
+		Provide: func(context.Context, agent.InvokingContext) ([]*message.Message, []agent.Option, error) {
+			provided++
+			return nil, nil, nil
+		},
+		Middleware: func(_ context.Context, in agent.InvokingContext) ([]agent.CallMiddleware, error) {
+			registered++
+			s, _ := agent.GetOption(in.Options, agent.WithSession)
+			cursor, _ := agent.GetOption(in.Options, agent.WithContinuationToken)
+			if s != session || cursor != token {
+				t.Fatal("recorder did not receive this invocation's session and checkpoint")
+			}
+			var saved turn
+			if cursor == "" {
+				saved.Prompt = in.Messages[0].String()
+			} else if ok, err := s.Get("recorder:"+cursor, &saved); err != nil {
+				return nil, err
+			} else if !ok {
+				return nil, errors.New("recorder checkpoint not found")
+			}
+			observe := func(next agent.RunFunc, ctx context.Context, msgs []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				return func(yield func(*agent.ResponseUpdate, error) bool) {
+					for update, err := range next(ctx, msgs, opts...) {
+						if update != nil {
+							saved.Answer += update.String()
+							if update.ContinuationToken != "" {
+								s.Set("recorder:"+update.ContinuationToken, saved)
+							}
+						}
+						if !yield(update, err) || err != nil {
+							return
+						}
+					}
+					s.Set("recorder:complete", saved)
+				}
+			}
+			return []agent.CallMiddleware{{Provider: observe}}, nil
+		},
+	})
+	runner := agenttest.Runner{Responses: agenttest.NewResponseBuilder().AddText("lo").Build()}
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runner.Run)}, agent.Config{ContextProviders: []agent.ContextProvider{recorder}})
+	token = pauseRun(t, a, session, []*message.Message{message.NewText("input")}, &agent.ResponseUpdate{
+		Contents: message.NewText("Hel").Contents, ContinuationToken: "cursor",
+	})
+	data, err := json.Marshal(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session = new(agent.Session)
+	if err := json.Unmarshal(data, session); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	if err != nil || resp.String() != "lo" {
+		t.Fatalf("resumed response = %q, err=%v", resp, err)
+	}
+	var got turn
+	if ok, err := session.Get("recorder:complete", &got); !ok || err != nil || got != (turn{"input", "Hello"}) {
+		t.Fatalf("reconstructed turn = %+v, ok=%t, err=%v", got, ok, err)
+	}
+	if provided != 1 || registered != 2 {
+		t.Fatalf("prompt enrichments = %d, middleware registrations = %d; want 1, 2", provided, registered)
+	}
+}
+
+func TestAgent_Run_ResumesFromLatestProviderToken(t *testing.T) {
 	runCalls := 0
 	runFn := func(_ context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		runCalls++
@@ -3555,8 +3634,8 @@ func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *te
 		firstToken = update.ContinuationToken
 		break
 	}
-	if firstToken == "" {
-		t.Fatal("expected a continuation on the first update")
+	if firstToken != "inner-1" {
+		t.Fatalf("first token = %q, want inner-1", firstToken)
 	}
 
 	var lastToken string
@@ -3577,6 +3656,9 @@ func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *te
 	if want := []string{" upon", " a", " time"}; !slices.Equal(deltas, want) {
 		t.Fatalf("first resume delivered %q, want %q", deltas, want)
 	}
+	if lastToken != "inner-4" {
+		t.Fatalf("last token = %q, want inner-4", lastToken)
+	}
 	response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(lastToken), agent.Stream(true)).Collect()
 	if err != nil {
 		t.Fatal(err)
@@ -3588,12 +3670,12 @@ func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := messageStrings(history), []string{"Tell me a story", "Once upon a time."}; !slices.Equal(got, want) {
+	if got, want := messageStrings(history), []string{"."}; !slices.Equal(got, want) {
 		t.Fatalf("history after two resumptions = %q, want %q", got, want)
 	}
 }
 
-func TestAgent_Run_ContinuationToken_PersistsSavedResponseUpdates(t *testing.T) {
+func TestAgent_Run_ContinuationNotifiesProvidersWithResumedUpdatesOnly(t *testing.T) {
 	var historyResponseMessages []*message.Message
 	var contextResponseMessages []*message.Message
 	var historyStoreCalls, contextStoreCalls int
@@ -3652,11 +3734,11 @@ func TestAgent_Run_ContinuationToken_PersistsSavedResponseUpdates(t *testing.T) 
 	if historyStoreCalls != 1 || contextStoreCalls != 1 {
 		t.Fatalf("history/context store calls = %d/%d, want 1/1", historyStoreCalls, contextStoreCalls)
 	}
-	if got := messageStrings(historyResponseMessages); !slices.Equal(got, []string{"once upon a time"}) {
-		t.Fatalf("history response messages = %v, want [once upon a time]", got)
+	if got := messageStrings(historyResponseMessages); !slices.Equal(got, []string{" upon a time"}) {
+		t.Fatalf("history response messages = %q, want only the resumed text", got)
 	}
-	if got := messageStrings(contextResponseMessages); !slices.Equal(got, []string{"once upon a time"}) {
-		t.Fatalf("context response messages = %v, want [once upon a time]", got)
+	if got := messageStrings(contextResponseMessages); !slices.Equal(got, []string{" upon a time"}) {
+		t.Fatalf("context response messages = %q, want only the resumed text", got)
 	}
 	if historyStoreSawContinuationToken {
 		t.Fatal("history provider Store saw continuation token option")
@@ -3666,7 +3748,7 @@ func TestAgent_Run_ContinuationToken_PersistsSavedResponseUpdates(t *testing.T) 
 	}
 }
 
-func TestAgent_Run_ContinuationToken_PersistsSavedInputMessages(t *testing.T) {
+func TestAgent_Run_ContinuationDoesNotReplayInputMessages(t *testing.T) {
 	var historyRequestMessages []*message.Message
 	var contextRequestMessages []*message.Message
 	historyProvider := agent.NewHistoryProvider(agent.HistoryProviderConfig{
@@ -3705,11 +3787,11 @@ func TestAgent_Run_ContinuationToken_PersistsSavedInputMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got := messageStrings(historyRequestMessages); !slices.Equal(got, []string{"Tell me a story"}) {
-		t.Fatalf("history request messages = %v, want [Tell me a story]", got)
+	if len(historyRequestMessages) != 0 {
+		t.Fatalf("history received earlier input: %v", historyRequestMessages)
 	}
-	if got := messageStrings(contextRequestMessages); !slices.Equal(got, []string{"Tell me a story"}) {
-		t.Fatalf("context request messages = %v, want [Tell me a story]", got)
+	if len(contextRequestMessages) != 0 {
+		t.Fatalf("context provider received earlier input: %v", contextRequestMessages)
 	}
 }
 
@@ -3723,7 +3805,7 @@ func TestAgent_FirstContinuationAfterToolRound(t *testing.T) {
 				turns.NewTurn()
 			}
 			runner := agenttest.Runner{Responses: turns.AddText("!").Build()}
-			a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}},
+			a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{})},
 				agent.Config{Tools: []tool.Tool{lookup}})
 			s := new(agent.Session)
 			opts := []agent.Option{agent.WithSession(s), agent.Stream(true)}
@@ -3752,6 +3834,12 @@ func TestAgent_FirstContinuationAfterToolRound(t *testing.T) {
 			history, err := s.InMemoryHistory("")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "resumed" {
+				if got := messageStrings(history); !slices.Equal(got, []string{"!"}) {
+					t.Fatalf("resumed history = %q, want only the new segment", got)
+				}
+				return
 			}
 			executionPortHistoryTypes(t, history,
 				[]message.Role{message.RoleUser, message.RoleAssistant, message.RoleTool, message.RoleAssistant},
@@ -4289,7 +4377,7 @@ func TestAgent_Run_StreamingPreservesReportedConversationID(t *testing.T) {
 		return "found", nil
 	})
 	a := agent.New(agent.ProviderConfig{
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 		Run: func(_ context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
 				calls++
@@ -4378,13 +4466,12 @@ func TestAgent_Run_BufferingPreservesMessageProperties(t *testing.T) {
 						}
 					}}
 					if tc.autocall {
-						provider.Middlewares = []agent.Middleware{toolautocall.New(toolautocall.Config{})}
+						provider.RunLoop = toolautocall.New(toolautocall.Config{})
 					}
-					config := agent.Config{RequirePerServiceCallHistoryPersistence: tc.history}
-					if tc.injection {
-						config.MessageInjector = &agent.MessageInjector{}
-					}
-					a := agent.New(provider, config)
+					a := agent.New(provider, agent.Config{
+						RequirePerServiceCallHistoryPersistence: tc.history,
+						EnableMessageInjection:                  tc.injection,
+					})
 					session := &agent.Session{}
 					response, err := a.RunText(t.Context(), "start", agent.WithSession(session), agent.Stream(stream), agent.AllowBackgroundResponses(true)).Collect()
 					if err != nil {
@@ -4433,7 +4520,7 @@ func TestAgent_Run_NonStreamingUsesFinalToolResponseConversationID(t *testing.T)
 				return "found", nil
 			})
 			a := agent.New(agent.ProviderConfig{
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 				Run: func(_ context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
 						calls++
@@ -5145,12 +5232,13 @@ func TestAgent_Run_PipelineOrder_AgentHistoryContextProviderMiddlewareRun(t *tes
 	var providerTools []tool.Tool
 	var runMessages []string
 
-	agentMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	agentMiddleware := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		sequence = append(sequence, "agent")
 		agentTools = slices.Collect(agent.AllOptions(options, agent.WithTool))
 		messages = append(slices.Clone(messages), message.NewText("agent"))
 		return next(ctx, messages, options...)
-	})
+	}}
+
 	historyProvider := agent.NewHistoryProvider(agent.HistoryProviderConfig{
 		SourceID: "history",
 		Provide: func(_ context.Context, invoking agent.InvokingContext) ([]*message.Message, error) {
@@ -5167,12 +5255,13 @@ func TestAgent_Run_PipelineOrder_AgentHistoryContextProviderMiddlewareRun(t *tes
 			return []*message.Message{message.NewText("context")}, []agent.Option{agent.WithTool(contextTool)}, nil
 		},
 	})
-	providerMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	providerMiddleware := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		sequence = append(sequence, "provider")
 		providerMessages = messageStrings(messages)
 		providerTools = slices.Collect(agent.AllOptions(options, agent.WithTool))
 		return next(ctx, messages, options...)
-	})
+	}}
+
 	runFn := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		sequence = append(sequence, "run")
 		runMessages = messageStrings(messages)
@@ -5181,13 +5270,10 @@ func TestAgent_Run_PipelineOrder_AgentHistoryContextProviderMiddlewareRun(t *tes
 		}
 	}
 
-	a := agent.New(agent.ProviderConfig{
-		Run:         runFn,
-		Middlewares: []agent.Middleware{providerMiddleware},
-	}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{
 		ID:               "test-agent",
 		Name:             "test-agent",
-		Middlewares:      []agent.Middleware{agentMiddleware},
+		Middlewares:      []agent.Middleware{agentMiddleware, providerMiddleware},
 		HistoryProvider:  historyProvider,
 		ContextProviders: []agent.ContextProvider{contextProvider},
 	})
@@ -5218,6 +5304,70 @@ func TestAgent_Run_PipelineOrder_AgentHistoryContextProviderMiddlewareRun(t *tes
 	}
 	if got, want := runMessages, []string{"history", "input", "agent", "context"}; !slices.Equal(got, want) {
 		t.Fatalf("expected run messages %v, got %v", want, got)
+	}
+}
+
+func TestMiddleware_OrderAndRunScope(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			var trace []string
+			middleware := func(name string) agent.Middleware {
+				return multiScopeTrace{trace: &trace, name: name}
+			}
+			toolFn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+				trace = append(trace, "tool")
+				return "found", nil
+			})
+			model := func(context.Context, []*message.Message, ...agent.Option) { trace = append(trace, "model") }
+			runner := agenttest.Runner{Responses: agenttest.NewResponseBuilder(model).AddFunctionCall("call", "lookup", "{}").
+				NewTurn(model).AddText("done").NewTurn(model).AddText("plain").Build()}
+			a := agent.New(agent.ProviderConfig{
+				Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{AdditionalTools: []tool.Tool{toolFn}}),
+			}, agent.Config{
+				Middlewares: []agent.Middleware{middleware("configured")},
+				ContextProviders: []agent.ContextProvider{agent.NewContextProvider(agent.ContextProviderConfig{
+					SourceID: "recorder",
+					Middleware: func(_ context.Context, in agent.InvokingContext) ([]agent.CallMiddleware, error) {
+						trace = append(trace, "register")
+						if in.Messages[0].String() == "lookup" {
+							hooks := middleware("provider").Hooks()
+							return []agent.CallMiddleware{{Provider: hooks.Provider, Function: hooks.Function}}, nil
+						}
+						return nil, nil
+					},
+				})},
+			})
+			if _, err := a.RunText(t.Context(), "lookup", agent.Stream(stream), agent.WithMiddleware(middleware("run").Hooks())).Collect(); err != nil {
+				t.Fatal(err)
+			}
+			modelCall := []string{"configured-model-Pre", "run-model-Pre", "provider-model-Pre", "model", "provider-model-Post", "run-model-Post", "configured-model-Post"}
+			toolCall := []string{"configured-fn-Pre", "run-fn-Pre", "provider-fn-Pre", "tool", "provider-fn-Post", "run-fn-Post", "configured-fn-Post"}
+			if want := slices.Concat([]string{"configured-hooks", "run-hooks", "configured-agent-Pre", "run-agent-Pre", "register", "provider-hooks"}, modelCall, toolCall, modelCall,
+				[]string{"run-agent-Post", "configured-agent-Post"}); !slices.Equal(trace, want) {
+				t.Fatalf("middleware order = %q, want %q", trace, want)
+			}
+			trace = nil
+			if _, err := a.RunText(t.Context(), "plain", agent.Stream(stream)).Collect(); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"configured-agent-Pre", "register", "configured-model-Pre", "model", "configured-model-Post", "configured-agent-Post"}; !slices.Equal(trace, want) {
+				t.Fatalf("next invocation = %q, want %q", trace, want)
+			}
+		})
+	}
+}
+
+func TestCallMiddleware_ContributionError(t *testing.T) {
+	want := errors.New("cannot configure middleware")
+	p := agent.NewContextProvider(agent.ContextProviderConfig{
+		SourceID: "recorder",
+		Middleware: func(context.Context, agent.InvokingContext) ([]agent.CallMiddleware, error) {
+			return nil, want
+		},
+	})
+	a := agent.New(agent.ProviderConfig{Run: failRunFunc(errors.New("unexpected provider call"))}, agent.Config{ContextProviders: []agent.ContextProvider{p}})
+	if _, err := a.RunText(t.Context(), "input").Collect(); !errors.Is(err, want) {
+		t.Fatalf("RunText error = %v, want %v", err, want)
 	}
 }
 

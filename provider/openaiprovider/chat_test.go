@@ -255,7 +255,7 @@ func TestChatCompletionsAgent_FunctionInvocationMiddleware(t *testing.T) {
 					toolCalls++
 					return "found", nil
 				})
-				middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 					middlewareCalls++
 					if invocation.Function != fn || invocation.CallID != "call-1" {
 						t.Errorf("unexpected invocation: %#v", invocation)
@@ -263,9 +263,10 @@ func TestChatCompletionsAgent_FunctionInvocationMiddleware(t *testing.T) {
 					if block {
 						return "blocked", nil
 					}
-					return next(ctx, invocation)
-				})
-				cfg := agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}}
+					return next(ctx)
+				}}
+
+				cfg := agent.Config{Middlewares: []agent.Middleware{middleware}}
 				autoCall := &toolautocall.Config{}
 				switch source {
 				case "configured":
@@ -881,9 +882,8 @@ func TestChatAgentConfigEnablesMessageInjectionInsideToolAutoCall(t *testing.T) 
 	defer server.Close()
 
 	session := &agent.Session{}
-	injection := &agent.MessageInjector{}
 	inject := functool.MustNew(functool.Config{Name: "Inject"}, func(context.Context, struct{}) (string, error) {
-		if err := injection.EnqueueMessages(session, message.NewText("injected follow-up")); err != nil {
+		if err := session.EnqueueMessages(message.NewText("injected follow-up")); err != nil {
 			return "", err
 		}
 		return "ok", nil
@@ -893,8 +893,8 @@ func TestChatAgentConfigEnablesMessageInjectionInsideToolAutoCall(t *testing.T) 
 		openaiprovider.AgentConfig{
 			Model: "gpt-4o-mini",
 			Config: agent.Config{
-				MessageInjector: injection,
-				Tools:           []tool.Tool{inject},
+				EnableMessageInjection: true,
+				Tools:                  []tool.Tool{inject},
 			},
 		},
 	)

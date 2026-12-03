@@ -23,6 +23,7 @@ type Option interface {
 
 type (
 	responseFormatOpt    struct{ format.ResponseFormat }
+	middlewareOpt        struct{ Middleware }
 	continuationTokenOpt string
 	instructionsOpt      string
 	serviceIDOpt         string
@@ -37,6 +38,7 @@ type (
 )
 
 func (o responseFormatOpt) MAFValue() any           { return o.ResponseFormat }
+func (o middlewareOpt) MAFValue() any               { return o.Middleware }
 func (o streamOpt) MAFValue() any                   { return bool(o) }
 func (o continuationTokenOpt) MAFValue() any        { return string(o) }
 func (o instructionsOpt) MAFValue() any             { return string(o) }
@@ -142,19 +144,26 @@ func WithSession(session *Session) Option {
 	return sessionOpt{session}
 }
 
-// WithContinuationToken sets the continuation token for resuming and getting the result
-// of the agent response identified by this token.
+// WithMiddleware adds the hooks supplied by m to this run. Use [Hooks]
+// to register callbacks directly. Repeat the option to add multiple entries.
+// Within each category they run in order, inside
+// [Config.Middlewares] and outside context-provider contributions.
+// Middleware added after the run has started must not supply an agent hook.
+// Nil middleware and nil hooks are ignored.
+func WithMiddleware(m Middleware) Option {
+	return middlewareOpt{m}
+}
+
+// WithContinuationToken lets [Agent.Run] poll a background response or resume
+// its stream. Pass the last nonempty token from [Response.ContinuationToken] or
+// [ResponseUpdate.ContinuationToken] unchanged, with no input messages.
+// Set [Stream] to true to resume streaming instead of polling.
 //
-// This token is used for background responses that can be activated via
-// [AllowBackgroundResponses] if the agent supports them. A streamed background
-// response started with [Stream] can be resumed by passing a token from
-// [ResponseUpdate.ContinuationToken] to a later [Agent.Run]. A non-streamed
-// background response can be polled by passing [Response.ContinuationToken] to
-// a later Agent.Run with no input messages.
+// The agent does not replay earlier input or output. A provider may replay
+// output when a stream resumes.
 //
-// Treat tokens as opaque. A streaming token may contain messages and earlier
-// updates. Avoid logging tokens; applications that accept them from clients
-// must verify that the caller is allowed to resume the operation.
+// If your application accepts a token from a client, verify that the caller is
+// authorized to resume that specific operation.
 func WithContinuationToken(token string) Option {
 	return continuationTokenOpt(token)
 }

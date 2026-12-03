@@ -44,6 +44,17 @@ type ContextProvider interface {
 	Invoked(context.Context, InvokedContext) error
 }
 
+// MiddlewareContextProvider is a [ContextProvider] that contributes middleware
+// for the current invocation.
+type MiddlewareContextProvider interface {
+	ContextProvider
+
+	// Middleware runs once per invocation, after [ContextProvider.Invoking] on
+	// fresh runs. It also runs on continuations, when Invoking is skipped.
+	// The options include the session and, on resume, the caller's continuation token.
+	Middleware(context.Context, InvokingContext) ([]CallMiddleware, error)
+}
+
 // InvokingContext contains the agent invocation context available to a
 // [ContextProvider] before the provider run starts.
 //
@@ -67,7 +78,9 @@ type InvokedContext struct {
 	// RequestMessages are the messages used for the invocation.
 	RequestMessages []*message.Message
 
-	// ResponseMessages are the messages produced by the invocation.
+	// ResponseMessages are the messages produced by this invocation. On resume,
+	// they do not include updates delivered before the interruption unless the
+	// provider itself replays them.
 	ResponseMessages []*message.Message
 
 	// Options are the run options used for the invocation.
@@ -97,6 +110,9 @@ type ContextProviderConfig struct {
 	// Optional retrieval hook that returns additional provider context messages and run options.
 	Provide func(context.Context, InvokingContext) ([]*message.Message, []Option, error)
 
+	// Optional [MiddlewareContextProvider.Middleware] hook for both fresh and resumed invocations.
+	Middleware func(context.Context, InvokingContext) ([]CallMiddleware, error)
+
 	// Optional storage hook. Defaults to no-op.
 	Store func(context.Context, InvokedContext) error
 }
@@ -118,6 +134,36 @@ func NewContextProvider(config ContextProviderConfig) ContextProvider {
 		panic("SourceID is required")
 	}
 	return &defaultContextProvider{config: config}
+}
+
+func (p *defaultContextProvider) Middleware(ctx context.Context, invoking InvokingContext) ([]CallMiddleware, error) {
+	if p.config.Middleware == nil {
+		return nil, nil
+	}
+	return p.config.Middleware(ctx, invoking)
+}
+
+func prepareContextProvider(ctx context.Context, p ContextProvider, in InvokingContext, enrich bool) ([]*message.Message, []Option, error) {
+	if enrich {
+		var err error
+		in.Messages, in.Options, err = p.Invoking(ctx, in)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if contributor, ok := p.(MiddlewareContextProvider); ok {
+		m, err := contributor.Middleware(ctx, in)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(m) != 0 {
+			in.Options = slices.Clone(in.Options)
+			for _, mw := range m {
+				in.Options = append(in.Options, WithMiddleware(mw))
+			}
+		}
+	}
+	return in.Messages, in.Options, nil
 }
 
 // Invoking returns the input messages and options with this provider's additions applied.
@@ -190,53 +236,41 @@ func (p *defaultContextProvider) Invoked(ctx context.Context, invoked InvokedCon
 	return p.config.Store(ctx, InvokedContext{RequestMessages: filteredReq, ResponseMessages: filteredResp, Options: invoked.Options, Err: invoked.Err})
 }
 
-// ContextProviderMiddleware adapts a context provider into middleware for
-// callers that explicitly need middleware composition. Agents configured with
-// Config.ContextProviders run providers through the agent lifecycle rather than
-// through this adapter.
-func ContextProviderMiddleware(p ContextProvider) Middleware {
+// ContextProviderMiddleware returns a run hook that invokes p at the selected scope.
+func ContextProviderMiddleware(p ContextProvider) RunHook {
 	if p == nil {
 		panic("context provider is required")
 	}
-	return &contextProviderMiddleware{provider: p}
-}
-
-type contextProviderMiddleware struct {
-	provider ContextProvider
-}
-
-func (r *contextProviderMiddleware) Run(next RunFunc, ctx context.Context, messages []*message.Message, options ...Option) iter.Seq2[*ResponseUpdate, error] {
-	return func(yield func(*ResponseUpdate, error) bool) {
-		var err error
-		messages, options, err = r.provider.Invoking(ctx, InvokingContext{Messages: messages, Options: options})
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-
-		requestMessages := messages
-		var resp Response
-		var invokeErr error
-		var stopped bool
-		for update, err := range next(ctx, messages, options...) {
-			if update != nil {
-				resp.Update(update)
-			}
+	return func(next RunFunc, ctx context.Context, messages []*message.Message, options ...Option) iter.Seq2[*ResponseUpdate, error] {
+		return func(yield func(*ResponseUpdate, error) bool) {
+			var err error
+			messages, options, err = prepareContextProvider(ctx, p, InvokingContext{Messages: messages, Options: options}, true)
 			if err != nil {
-				invokeErr = err
+				yield(nil, err)
+				return
 			}
-			if !yield(update, err) {
-				stopped = true
-				break
-			}
-		}
-		resp.Coalesce()
 
-		if err := r.provider.Invoked(ctx, InvokedContext{RequestMessages: requestMessages, ResponseMessages: resp.Messages, Options: options, Err: invokeErr}); err != nil {
-			if !stopped {
+			requestMessages := messages
+			var resp Response
+			var invokeErr error
+			var stopped bool
+			for update, err := range next(ctx, messages, options...) {
+				if update != nil {
+					resp.Update(update)
+				}
+				if err != nil {
+					invokeErr = err
+				}
+				if !yield(update, err) {
+					stopped = true
+					break
+				}
+			}
+			resp.Coalesce()
+
+			if err := p.Invoked(ctx, InvokedContext{RequestMessages: requestMessages, ResponseMessages: resp.Messages, Options: options, Err: invokeErr}); err != nil && !stopped {
 				yield(nil, err)
 			}
-			return
 		}
 	}
 }

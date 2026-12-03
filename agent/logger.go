@@ -13,13 +13,14 @@ import (
 	"github.com/microsoft/agent-framework-go/message"
 )
 
-func newRunLoggerMiddleware(logger *slog.Logger, sensitiveData bool) Middleware {
-	return &runLoggerMiddleware{l: slogx.Logger{
+func newRunLoggerMiddleware(logger *slog.Logger, sensitiveData bool) RunHook {
+	m := &runLoggerMiddleware{l: slogx.Logger{
 		Logger:        logger,
 		SensitiveData: sensitiveData,
 		Type:          slogx.TypeMiddleware,
 		Name:          "logger",
 	}}
+	return m.Run
 }
 
 type runLoggerMiddleware struct {

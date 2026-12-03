@@ -19,7 +19,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/microsoft/agent-framework-go/agent"
 	"github.com/microsoft/agent-framework-go/internal/slogx"
-	"github.com/microsoft/agent-framework-go/internal/toolmiddleware"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/tool"
 )
@@ -30,38 +29,6 @@ const (
 	pendingApprovalRequestsStateKey           = "toolautocall.pendingApprovalRequests"
 	pendingAutoApprovedCallsStateKey          = "toolautocall.pendingAutoApprovedCalls"
 )
-
-// Tracer instruments individual tool invocations without depending on a tracing
-// backend. Implementations must be safe for concurrent calls.
-type Tracer interface {
-	// StartToolCall begins tracing an invocation. The non-nil call and definition
-	// are read-only. Calls awaiting approval and tools that cannot be invoked are
-	// not traced.
-	//
-	// The returned context is passed to the tool. The returned completion
-	// function is called exactly once with the invocation's final error, or nil
-	// on success, after any tool panic has been recovered. Both return values
-	// must be non-nil.
-	StartToolCall(ctx context.Context, call *message.FunctionCallContent, definition tool.Tool) (context.Context, func(error))
-}
-
-type tracerContextKey struct{}
-
-type tracerContextValue struct {
-	tracer Tracer
-}
-
-// WithTracer returns a context that supplies tracer to automatic tool invocations.
-// A nil tracer disables context-provided tracing. [Config.Tracer] takes precedence
-// over the context-provided tracer.
-func WithTracer(ctx context.Context, tracer Tracer) context.Context {
-	return context.WithValue(ctx, tracerContextKey{}, tracerContextValue{tracer: tracer})
-}
-
-func tracerFromContext(ctx context.Context) Tracer {
-	value, _ := ctx.Value(tracerContextKey{}).(tracerContextValue)
-	return value.tracer
-}
 
 // Config configures the automatic tool invocation middleware.
 //
@@ -80,16 +47,11 @@ type Config struct {
 	// are included in logs. The default is false.
 	LogSensitiveData bool
 
-	// Tracer instruments tool invocations. It takes precedence over the tracer
-	// supplied through [WithTracer]. If nil, the context-provided tracer is used
-	// when available; otherwise tool invocations are not traced.
-	Tracer Tracer
-
 	// AdditionalTools are tools the middleware can invoke without adding them to
 	// provider requests. Request tools supplied through agent options take
 	// precedence; this collection is consulted afterward, which is useful when the
 	// provider is already configured with tool declarations out of band.
-	// Function invocation middleware registered before this middleware also wraps these tools.
+	// Function middleware for the current run also applies to these tools.
 	AdditionalTools []tool.Tool
 
 	// IncludeDetailedErrors controls whether tool error details are included in
@@ -120,8 +82,9 @@ type Config struct {
 
 	// MaximumIterationsPerRequest is the maximum number of tool-invocation rounds
 	// performed for a single run. When the limit is reached, the middleware makes a
-	// final provider request without schema tools so no more local function calls
-	// are requested. When nil, the default of 40 is used. Zero disables the
+	// final provider request without schema-tool declarations so no more local
+	// function calls are requested. Other tools and provider-specific options
+	// are preserved. When nil, the default of 40 is used. Zero disables the
 	// middleware as described by [Config]. Negative values are invalid.
 	MaximumIterationsPerRequest *int
 
@@ -142,7 +105,6 @@ type Config struct {
 
 type autocall struct {
 	logger                              slogx.Logger
-	tracer                              Tracer
 	additionalTools                     []tool.Tool
 	includeDetailedErrors               bool
 	terminateOnUnknownCalls             bool
@@ -154,8 +116,9 @@ type autocall struct {
 	disableApprovalNotRequiredBypassing bool
 }
 
-// New creates automatic tool-invocation middleware configured by cfg.
-func New(cfg Config) agent.Middleware {
+// New builds an automatic tool-invocation loop for [agent.ProviderConfig.RunLoop].
+// The returned function binds the loop to the supplied provider call.
+func New(cfg Config) func(call agent.RunFunc) agent.RunFunc {
 	if cfg.NewID == nil {
 		cfg.NewID = uuid.NewString
 	}
@@ -174,7 +137,6 @@ func New(cfg Config) agent.Middleware {
 			Type:          slogx.TypeMiddleware,
 			Name:          "autocall",
 		},
-		tracer:                              cfg.Tracer,
 		additionalTools:                     cfg.AdditionalTools,
 		includeDetailedErrors:               cfg.IncludeDetailedErrors,
 		terminateOnUnknownCalls:             cfg.TerminateOnUnknownCalls,
@@ -185,10 +147,14 @@ func New(cfg Config) agent.Middleware {
 		disableApprovalResponseBinding:      cfg.DisableApprovalResponseBinding,
 		disableApprovalNotRequiredBypassing: cfg.DisableApprovalNotRequiredFunctionBypassing,
 	}
-	return ac
+	return func(call agent.RunFunc) agent.RunFunc {
+		return func(ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			return ac.invoke(call, ctx, messages, opts...)
+		}
+	}
 }
 
-func (f *autocall) Run(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+func (f *autocall) invoke(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 	if stream, _ := agent.GetOption(opts, agent.Stream); stream || f.maximumIterationsPerRequest == 0 {
 		return f.run(next, ctx, messages, opts, nil)
 	}
@@ -266,7 +232,7 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 			}
 			messagesCloned = changed
 		}
-		tools, _ := f.createToolsMap(opts)
+		tools := f.createToolsMap(opts)
 		var approvalCallOrder []string
 		var autoApprovedCalls *pendingAutoApprovedCallsState
 		var injectedAutoApprovals bool
@@ -303,12 +269,10 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 		// but there's no benefit to doing so.
 		toolMsgID := f.newID()
 		var errCount int
-		if hasAnyApprovalContent(messages) {
+		needsProcessing := approvalResponseNeedsProcessingByRequestID(messages)
+		if lastApproval := lastFunctionApprovalIndex(messages, needsProcessing); lastApproval >= 0 {
 			messages = slices.Clone(messages)
 			messagesCloned = true
-			// We also need a synthetic ID for the function call content for approved function calls
-			// where we don't know what the original message id of the function call was.
-			funcCallFallbackMsgID := f.newID()
 
 			// A previous turn may have translated FunctionCallContents from the inner client into approval requests sent back to the caller,
 			// for any functions that were actually ApprovalRequiredFunctions. If the incoming chat messages include responses to those
@@ -319,7 +283,7 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 			var preDownstreamCallHistory []*message.Message
 			var approvedResultInsertIdx int
 			var err error
-			messages, preDownstreamCallHistory, notInvokedMsgs, approvedResultInsertIdx, err = f.processToolApprovalResponses(ctx, messages, approvalCallOrder, toolMsgID, funcCallFallbackMsgID, serviceManagedHistory)
+			messages, preDownstreamCallHistory, notInvokedMsgs, approvedResultInsertIdx, err = f.processToolApprovalResponses(ctx, messages, lastApproval, needsProcessing, approvalCallOrder, toolMsgID, serviceManagedHistory)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -336,7 +300,7 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 			// Invoke approved approval responses, which generates some additional FRC wrapped in ChatMessage.
 			var newMsg *message.Message
 			var shouldTerminate bool
-			newMsg, errCount, shouldTerminate, err = f.invokeApprovedToolApprovalResponses(ctx, notInvokedMsgs, tools, 0)
+			newMsg, errCount, shouldTerminate, err = f.invokeApprovedToolApprovalResponses(ctx, notInvokedMsgs, tools, 0, opts)
 			if newMsg != nil {
 				opts = updateOptionsForNextIteration(opts)
 				messages = slices.Insert(messages, approvedResultInsertIdx, newMsg)
@@ -375,7 +339,7 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 				f.logger.Debug(ctx, "reached maximum iteration count; stopping function invocation loop", "maximumIterationsPerRequest", f.maximumIterationsPerRequest)
 				opts = prepareOptionsForLastIteration(opts)
 			}
-			tools, requiresApproval := f.createToolsMap(opts)
+			tools := f.createToolsMap(opts)
 
 			// Reset slice without reallocating.
 			updates = updates[:0]
@@ -417,12 +381,14 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 			}
 			// Mark function calls as informational-only if the server already provided matching function results.
 			functionCallContents = markServerHandledFunctionCalls(updates, functionCallContents)
-			hasApprovalRequiringFcc := requiresApproval && checkForApprovalRequiringFCC(functionCallContents, tools)
+			requiresApproval := slices.ContainsFunc(functionCallContents, func(call *message.FunctionCallContent) bool {
+				return toolRequiresApproval(tools[call.Name])
+			})
 
 			// We need to yield any remaining updates that were not yielded while looping through the streamed updates.
 			for ; lastYieldedUpdateIdx < len(updates); lastYieldedUpdateIdx++ {
 				update := updates[lastYieldedUpdateIdx]
-				if hasApprovalRequiringFcc {
+				if requiresApproval {
 					if contents := f.prepareApprovalContents(ctx, update.Contents, tools, autoApprovedCalls, functionCallContents); contents != nil {
 						update.Contents = contents
 					}
@@ -433,7 +399,7 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 			}
 			// If there's nothing more to do, break out of the loop and allow the handling at the
 			// end to configure the response with aggregated data from previous requests.
-			if i >= f.maximumIterationsPerRequest || hasApprovalRequiringFcc || f.shouldTerminateLoopBasedOnHandleableFunctions(ctx, functionCallContents, tools) {
+			if i >= f.maximumIterationsPerRequest || requiresApproval || f.shouldTerminateLoopBasedOnHandleableFunctions(ctx, functionCallContents, tools) {
 				break
 			}
 
@@ -443,7 +409,7 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 			var newMsg *message.Message
 			var err error
 			var shouldTerminate bool
-			newMsg, errCount, shouldTerminate, err = f.processFunctionCalls(ctx, tools, functionCallContents, errCount)
+			newMsg, errCount, shouldTerminate, err = f.processFunctionCalls(ctx, tools, functionCallContents, errCount, opts)
 
 			// Stream any generated function results. This mirrors what's done for ResponseAsync, where the returned messages
 			// includes all activities, including generated function results.
@@ -501,7 +467,7 @@ func (f *autocall) prepareApprovalContents(ctx context.Context, contents message
 			declaration, known := tools[fcc.Name]
 			_, invocable := declaration.(tool.FuncTool)
 			if pending != nil && known && invocable && !toolRequiresApproval(declaration) {
-				autoApproved = append(autoApproved, snapshotFunctionCall(fcc))
+				autoApproved = append(autoApproved, fcc)
 				updated[i] = nil
 				continue
 			}
@@ -526,15 +492,6 @@ func toolRequiresApproval(t tool.SchemaTool) bool {
 
 func composeApprovalRequestID(callID string) string {
 	return "ficc_" + callID
-}
-
-func checkForApprovalRequiringFCC(functionCalls []*message.FunctionCallContent, tools map[string]tool.SchemaTool) bool {
-	for _, call := range functionCalls {
-		if toolRequiresApproval(tools[call.Name]) {
-			return true
-		}
-	}
-	return false
 }
 
 func convertToolResultMsgToUpdate(msg *message.Message, msgID string) *agent.ResponseUpdate {
@@ -585,47 +542,28 @@ func updateConversationIDForNextIteration(opts []agent.Option, conversationID *s
 	return append(slices.Clone(opts), agent.WithServiceID(nextID))
 }
 
-// prepareOptionsForLastIteration prepares options for the last iteration by removing schema tools.
-//
-// On the last iteration, we won't be processing any function calls, so we should not
-// include function declarations in the request. This prevents the inner client
-// from returning tool call requests that won't be handled.
+// The final provider call must not advertise functions the loop will no longer invoke.
 func prepareOptionsForLastIteration(opts []agent.Option) []agent.Option {
-	if len(opts) == 0 {
-		return opts
-	}
-
-	var nonSchemaTools []tool.Tool
-	removedAnySchemaTool := false
+	var hasSchemaTools, hasOtherTools bool
 	for tl := range agent.AllOptions(opts, agent.WithTool) {
 		if _, ok := tl.(tool.SchemaTool); ok {
-			removedAnySchemaTool = true
-			continue
+			hasSchemaTools = true
+		} else {
+			hasOtherTools = true
 		}
-		nonSchemaTools = append(nonSchemaTools, tl)
 	}
-
-	if !removedAnySchemaTool {
+	if !hasSchemaTools {
 		return opts
 	}
 
-	updated := make([]agent.Option, 0, len(opts)+len(nonSchemaTools)+1)
-	for _, opt := range opts {
-		if _, ok := opt.MAFValue().(tool.Tool); ok {
-			continue
+	toolOptionType := reflect.TypeOf(agent.WithTool(nil))
+	return slices.DeleteFunc(slices.Clone(opts), func(opt agent.Option) bool {
+		if reflect.TypeOf(opt) == toolOptionType {
+			_, schema := opt.MAFValue().(tool.SchemaTool)
+			return schema
 		}
-		updated = append(updated, opt)
-	}
-
-	for _, tl := range nonSchemaTools {
-		updated = append(updated, agent.WithTool(tl))
-	}
-
-	if len(nonSchemaTools) == 0 {
-		updated = slices.DeleteFunc(updated, isToolModeOption)
-	}
-
-	return updated
+		return !hasOtherTools && isToolModeOption(opt)
+	})
 }
 
 func isToolModeOption(opt agent.Option) bool {
@@ -672,40 +610,28 @@ func (f *autocall) shouldTerminateLoopBasedOnHandleableFunctions(ctx context.Con
 	return false
 }
 
-func (f *autocall) createToolsMap(opts []agent.Option) (mtools map[string]tool.SchemaTool, anyRequiredApproval bool) {
-	fn := func(t tool.Tool) {
-		if function, ok := t.(tool.FuncTool); ok {
-			for _, opt := range opts {
-				if wrap, ok := opt.(toolmiddleware.Wrapper); ok {
-					function = wrap(function)
-				}
-			}
-			t = function
-		}
-		if !anyRequiredApproval {
-			if approval, ok := t.(tool.ApprovalRequiredTool); ok && approval.ApprovalRequired() {
-				anyRequiredApproval = true
-			}
-		}
+func (f *autocall) createToolsMap(opts []agent.Option) map[string]tool.SchemaTool {
+	var tools map[string]tool.SchemaTool
+	add := func(t tool.Tool) {
 		declaration, ok := t.(tool.SchemaTool)
 		if !ok {
 			return
 		}
-		if mtools == nil {
-			mtools = make(map[string]tool.SchemaTool)
+		if tools == nil {
+			tools = make(map[string]tool.SchemaTool)
 		}
-		if _, exists := mtools[declaration.Name()]; exists {
-			return
+		name := declaration.Name()
+		if _, exists := tools[name]; !exists {
+			tools[name] = declaration
 		}
-		mtools[declaration.Name()] = declaration
 	}
 	for t := range agent.AllOptions(opts, agent.WithTool) {
-		fn(t)
+		add(t)
 	}
 	for _, t := range f.additionalTools {
-		fn(t)
+		add(t)
 	}
-	return mtools, anyRequiredApproval
+	return tools
 }
 
 func markServerHandledFunctionCalls(updates []*agent.ResponseUpdate, functionCalls []*message.FunctionCallContent) []*message.FunctionCallContent {
@@ -746,17 +672,15 @@ func markServerHandledFunctionCalls(updates []*agent.ResponseUpdate, functionCal
 	return filtered
 }
 
-func hasAnyApprovalContent(msgs []*message.Message) bool {
-	approvalResponseNeedsProcessing := approvalResponseNeedsProcessingByRequestID(msgs)
-	return slices.ContainsFunc(msgs, func(m *message.Message) bool {
-		return messageHasFunctionApproval(m, approvalResponseNeedsProcessing)
-	})
-}
-
-func messageHasFunctionApproval(msg *message.Message, approvalResponseNeedsProcessing map[string]bool) bool {
-	return msg != nil && slices.ContainsFunc(msg.Contents, func(content message.Content) bool {
-		return functionApprovalNeedsProcessing(content, approvalResponseNeedsProcessing)
-	})
+func lastFunctionApprovalIndex(msgs []*message.Message, needsProcessing map[string]bool) int {
+	for i, msg := range slices.Backward(msgs) {
+		if msg != nil && slices.ContainsFunc(msg.Contents, func(content message.Content) bool {
+			return functionApprovalNeedsProcessing(content, needsProcessing)
+		}) {
+			return i
+		}
+	}
+	return -1
 }
 
 func messageContainsOnlyFunctionApprovals(msg *message.Message, approvalResponseNeedsProcessing map[string]bool) bool {
@@ -1027,14 +951,8 @@ func (f *autocall) injectPendingAutoApprovedCalls(ctx context.Context, session *
 		return messages, nil, false, nil
 	}
 
-	insertIdx := 0
 	needsProcessing := approvalResponseNeedsProcessingByRequestID(messages)
-	for i, msg := range slices.Backward(messages) {
-		if messageHasFunctionApproval(msg, needsProcessing) {
-			insertIdx = i
-			break
-		}
-	}
+	insertIdx := max(0, lastFunctionApprovalIndex(messages, needsProcessing))
 	out := slices.Insert(slices.Clone(messages), insertIdx,
 		&message.Message{Role: message.RoleAssistant, Contents: requests},
 		message.New(responses...),
@@ -1087,10 +1005,7 @@ func snapshotApprovalRequest(request *message.ToolApprovalRequestContent) *messa
 	switch call := request.ToolCall.(type) {
 	case *message.FunctionCallContent:
 		if call != nil {
-			callClone := *call
-			callClone.AdditionalProperties = maps.Clone(call.AdditionalProperties)
-			callClone.Annotations = slices.Clone(call.Annotations)
-			clone.ToolCall = &callClone
+			clone.ToolCall = snapshotFunctionCall(call)
 		}
 	case *message.MCPServerToolCallContent:
 		if call != nil {
@@ -1138,7 +1053,7 @@ func snapshotFunctionCall(call *message.FunctionCallContent) *message.FunctionCa
 	return &clone
 }
 
-func (f *autocall) invokeApprovedToolApprovalResponses(ctx context.Context, approvals []toolApprovalResultWithRequestMessage, tools map[string]tool.SchemaTool, errCount int) (*message.Message, int, bool, error) {
+func (f *autocall) invokeApprovedToolApprovalResponses(ctx context.Context, approvals []toolApprovalResultWithRequestMessage, tools map[string]tool.SchemaTool, errCount int, opts []agent.Option) (*message.Message, int, bool, error) {
 	// Check if there are any function calls to do for any approved tool requests and execute them.
 	if len(approvals) == 0 {
 		return nil, errCount, false, nil
@@ -1154,7 +1069,7 @@ func (f *autocall) invokeApprovedToolApprovalResponses(ctx context.Context, appr
 	if len(funcCalls) == 0 {
 		return nil, errCount, false, nil
 	}
-	return f.processFunctionCalls(ctx, tools, funcCalls, errCount)
+	return f.processFunctionCalls(ctx, tools, funcCalls, errCount, opts)
 }
 
 type functionInvocationStatus int
@@ -1174,7 +1089,7 @@ type functionInvocationResult struct {
 	terminate bool
 }
 
-func (f *autocall) processFunctionCalls(ctx context.Context, tools map[string]tool.SchemaTool, funcCalls []*message.FunctionCallContent, errCount int) (*message.Message, int, bool, error) {
+func (f *autocall) processFunctionCalls(ctx context.Context, tools map[string]tool.SchemaTool, funcCalls []*message.FunctionCallContent, errCount int, opts []agent.Option) (*message.Message, int, bool, error) {
 	// We must add a response for every tool call, regardless of whether we successfully executed it or not.
 	// If we successfully execute it, we'll add the result. If we don't, we'll add an error.
 	if len(funcCalls) == 0 { // invariant
@@ -1195,7 +1110,7 @@ func (f *autocall) processFunctionCalls(ctx context.Context, tools map[string]to
 		for i, fc := range funcCalls {
 			go func() {
 				defer wg.Done()
-				parallelResults[i] = f.processFunctionCall(ctx, tools, fc)
+				parallelResults[i] = f.processFunctionCall(ctx, tools, fc, opts)
 			}()
 		}
 		wg.Wait()
@@ -1218,7 +1133,7 @@ func (f *autocall) processFunctionCalls(ctx context.Context, tools map[string]to
 	} else {
 		// Invoke each function serially.
 		for _, fc := range funcCalls {
-			result := f.processFunctionCall(ctx, tools, fc)
+			result := f.processFunctionCall(ctx, tools, fc, opts)
 			results = append(results, result)
 			// Request cancellation must bypass the recoverable tool-error path.
 			if err := ctx.Err(); err != nil {
@@ -1288,7 +1203,7 @@ func (f *autocall) updateConsecutiveErrorCountOrThrow(ctx context.Context, added
 	return errCount, nil
 }
 
-func (f *autocall) processFunctionCall(ctx context.Context, tools map[string]tool.SchemaTool, funcCall *message.FunctionCallContent) functionInvocationResult {
+func (f *autocall) processFunctionCall(ctx context.Context, tools map[string]tool.SchemaTool, funcCall *message.FunctionCallContent, opts []agent.Option) functionInvocationResult {
 	if err := ctx.Err(); err != nil {
 		return functionInvocationResult{status: functionInvocationStatusNotInvoked, call: funcCall, err: err}
 	}
@@ -1304,19 +1219,9 @@ func (f *autocall) processFunctionCall(ctx context.Context, tools map[string]too
 	}
 	f.logger.Debug(ctx, "calling function", "funcName", funcCall.Name, slogx.SensitiveData("arguments", funcCall.Arguments))
 	start := time.Now()
-	var terminate bool
-	ctx = toolmiddleware.WithInvocation(ctx, funcCall.CallID, &terminate)
 	var result any
 	var err error
-	tracer := f.tracer
-	if tracer == nil {
-		tracer = tracerFromContext(ctx)
-	}
-	if tracer != nil {
-		var complete func(error)
-		ctx, complete = tracer.StartToolCall(ctx, funcCall, declaration)
-		defer func() { complete(err) }()
-	}
+	inv := agent.FunctionInvocationContext{Function: tl, CallID: funcCall.CallID, Arguments: funcCall.Arguments}
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1327,7 +1232,7 @@ func (f *autocall) processFunctionCall(ctx context.Context, tools map[string]too
 				}
 			}
 		}()
-		result, err = tl.Call(ctx, funcCall.Arguments)
+		result, err = inv.Invoke(ctx, opts)
 	}()
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -1337,15 +1242,15 @@ func (f *autocall) processFunctionCall(ctx context.Context, tools map[string]too
 		}
 	}
 	f.logger.Debug(ctx, "function call completed", "funcName", funcCall.Name, "duration", time.Since(start), slogx.SensitiveData("result", result))
-	if terminate {
+	if inv.Terminate {
 		f.logger.Debug(ctx, "function requested termination", "funcName", funcCall.Name)
 	}
 
 	if err != nil {
-		return functionInvocationResult{status: functionInvocationStatusException, call: funcCall, err: err, terminate: terminate}
+		return functionInvocationResult{status: functionInvocationStatusException, call: funcCall, err: err, terminate: inv.Terminate}
 	}
 
-	return functionInvocationResult{status: functionInvocationStatusRanToCompletion, call: funcCall, result: result, terminate: terminate}
+	return functionInvocationResult{status: functionInvocationStatusRanToCompletion, call: funcCall, result: result, terminate: inv.Terminate}
 }
 
 func (f *autocall) createResponseMessage(results []functionInvocationResult) *message.Message {
@@ -1401,26 +1306,16 @@ func (f *autocall) createFunctionResultContent(result functionInvocationResult) 
 //   - Recreates tool call content for any ToolApprovalResponseContent that hasn't been handled yet.
 //   - Generates failed FunctionResultContent for any rejected function tool call.
 //   - Adds all the new content items to originalMessages and returns them as the pre-invocation history.
-func (f *autocall) processToolApprovalResponses(ctx context.Context, msgs []*message.Message, callOrder []string, toolMsgID, fallbackMsgID string, serviceManagedHistory bool) ([]*message.Message, []*message.Message, []toolApprovalResultWithRequestMessage, int, error) {
-	approvalResponseNeedsProcessing := approvalResponseNeedsProcessingByRequestID(msgs)
-	lastApprovalIdx := -1
-	for i, msg := range slices.Backward(msgs) {
-		if messageHasFunctionApproval(msg, approvalResponseNeedsProcessing) {
-			lastApprovalIdx = i
-			break
-		}
-	}
-	trailingMessageCount := 0
-	if lastApprovalIdx >= 0 {
-		trailingMessageCount = len(msgs) - (lastApprovalIdx + 1)
-		if !messageContainsOnlyFunctionApprovals(msgs[lastApprovalIdx], approvalResponseNeedsProcessing) {
-			trailingMessageCount++
-		}
+func (f *autocall) processToolApprovalResponses(ctx context.Context, msgs []*message.Message, lastApproval int, needsProcessing map[string]bool, callOrder []string, toolMsgID string, serviceManagedHistory bool) ([]*message.Message, []*message.Message, []toolApprovalResultWithRequestMessage, int, error) {
+	fallbackMsgID := f.newID()
+	trailingMessageCount := len(msgs) - lastApproval - 1
+	if !messageContainsOnlyFunctionApprovals(msgs[lastApproval], needsProcessing) {
+		trailingMessageCount++
 	}
 
 	// Extract any approval responses where we need to execute or reject the function calls.
 	// The original messages are also modified to remove all approval requests and responses.
-	msgs, approvals, rejections, err := f.extractAndRemoveToolApprovalRequestsAndResponses(ctx, msgs)
+	msgs, approvals, rejections, err := f.extractAndRemoveToolApprovalRequestsAndResponses(ctx, msgs, needsProcessing)
 	if err != nil {
 		return nil, nil, nil, 0, err
 	}
@@ -1488,16 +1383,13 @@ func cloneToolApprovalResponseContent(content *message.ToolApprovalResponseConte
 	return &cloned
 }
 
-func (f *autocall) extractAndRemoveToolApprovalRequestsAndResponses(ctx context.Context, msgs []*message.Message) (out []*message.Message, approvals, rejections []toolApprovalResultWithRequestMessage, err error) {
+func (f *autocall) extractAndRemoveToolApprovalRequestsAndResponses(ctx context.Context, msgs []*message.Message, needsProcessing map[string]bool) (out []*message.Message, approvals, rejections []toolApprovalResultWithRequestMessage, err error) {
 	var (
 		allApprovalRequestsMessages map[string]toolApprovalResultWithRequestMessage
 		approvalRequestCallIDs      map[string]struct{}
 		functionResultCallIds       map[string]struct{}
 		allApprovalResponses        []*message.ToolApprovalResponseContent
 	)
-	// A paired response is authoritative because request and response tool calls may
-	// be separate instances after serialization.
-	approvalResponseNeedsProcessing := approvalResponseNeedsProcessingByRequestID(msgs)
 	// 1st iteration, over all messages and content:
 	// - Build a list of all function call ids that are already executed.
 	// - Build a list of all function approval requests and responses.
@@ -1513,7 +1405,7 @@ func (f *autocall) extractAndRemoveToolApprovalRequestsAndResponses(ctx context.
 			switch c := c.(type) {
 			case *message.ToolApprovalRequestContent:
 				fcc, ok := approvalToolCallAsFunctionCall(c.ToolCall)
-				responseNeedsProcessing, hasResponse := approvalResponseNeedsProcessing[c.RequestID]
+				responseNeedsProcessing, hasResponse := needsProcessing[c.RequestID]
 				requestNeedsProcessing := ok && ((hasResponse && responseNeedsProcessing) || (!hasResponse && !fcc.InformationalOnly))
 				if !requestNeedsProcessing {
 					keptContents = append(keptContents, c)
@@ -1615,76 +1507,26 @@ func (f *autocall) extractAndRemoveToolApprovalRequestsAndResponses(ctx context.
 	return msgs, approvals, rejections, nil
 }
 
-func convertToToolCallContentMessages(messages []toolApprovalResultWithRequestMessage, fallbackMessageID string) []*message.Message {
-	var currentMsg *message.Message
-	var messagesByID map[string]*message.Message
-	var messageOrder []*message.Message // Track insertion order since Go maps don't preserve order
-	for _, msg := range messages {
-		if msg.Response == nil || msg.Response.ToolCall == nil {
+func convertToToolCallContentMessages(approvals []toolApprovalResultWithRequestMessage, fallbackMessageID string) []*message.Message {
+	byID := make(map[string]*message.Message)
+	var messages []*message.Message
+	for _, approval := range approvals {
+		if approval.Response == nil || approval.Response.ToolCall == nil {
 			continue
 		}
-
-		// Don't need to create a dictionary if we already have one or if it's the first iteration.
-		shouldCreateMap := messagesByID == nil && currentMsg != nil &&
-			// Everywhere we have no RequestMessage we use the fallbackMessageID, so in this case there is only one message.
-			(msg.RequestMessage != nil || currentMsg.ID != fallbackMessageID) &&
-			// Where we do have a RequestMessage, we can check if its message id differs from the current one.
-			(msg.RequestMessage != nil && currentMsg.ID != msg.RequestMessage.ID)
-		if shouldCreateMap {
-			// The majority of the time, all FCC would be part of a single message, so no need to create a dictionary for this case.
-			// If we are dealing with multiple messages though, we need to keep track of them by their message ID.
-			messagesByID = make(map[string]*message.Message)
-			previousMsgID := currentMsg.ID
-			if previousMsgID == fallbackMessageID {
-				previousMsgID = ""
-			}
-			messagesByID[previousMsgID] = currentMsg
-			messageOrder = append(messageOrder, currentMsg)
+		var id string
+		if approval.RequestMessage != nil {
+			id = approval.RequestMessage.ID
 		}
-
-		// When RequestMessage is nil, use empty string as lookup key (not fallbackMessageID)
-		// This matches .NET behavior which uses string.Empty for null RequestMessage
-		msgID := ""
-		if msg.RequestMessage != nil {
-			msgID = msg.RequestMessage.ID
+		if msg := byID[id]; msg != nil {
+			msg.Contents = append(msg.Contents, approval.Response.ToolCall)
+			continue
 		}
-
-		// Check if we already have a message with this ID.
-		var foundMsg *message.Message
-		if messagesByID != nil {
-			foundMsg = messagesByID[msgID]
-		} else if currentMsg != nil {
-			// If we don't have a map yet, check if currentMsg matches.
-			// For nil RequestMessage (msgID=""), we need to check if currentMsg also came from nil RequestMessage.
-			// We can detect this by checking if currentMsg.ID is the fallbackMessageID.
-			if msgID == "" && currentMsg.ID == fallbackMessageID {
-				foundMsg = currentMsg
-			} else if msgID != "" && currentMsg.ID == msgID {
-				foundMsg = currentMsg
-			}
-		}
-
-		if foundMsg == nil {
-			currentMsg = convertToToolCallContentMessage(msg, fallbackMessageID)
-			if messagesByID != nil {
-				messageOrder = append(messageOrder, currentMsg)
-			}
-		} else {
-			foundMsg.Contents = append(foundMsg.Contents, msg.Response.ToolCall)
-			currentMsg = foundMsg
-		}
-		if messagesByID != nil {
-			// Store with msgID as key, not currentMsg.ID, because we look up by msgID.
-			messagesByID[msgID] = currentMsg
-		}
+		msg := convertToToolCallContentMessage(approval, fallbackMessageID)
+		byID[id] = msg
+		messages = append(messages, msg)
 	}
-	if messagesByID != nil {
-		return messageOrder
-	}
-	if currentMsg != nil {
-		return []*message.Message{currentMsg}
-	}
-	return nil
+	return messages
 }
 
 func convertToToolCallContentMessage(msg toolApprovalResultWithRequestMessage, fallbackMessageID string) *message.Message {
