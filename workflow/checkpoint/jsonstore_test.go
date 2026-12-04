@@ -551,3 +551,235 @@ func TestFileSystemJSONStore_SameDirectoryAlreadyInUse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func appendToIndexFile(t *testing.T, dir, content string) {
+	t.Helper()
+	file, err := os.OpenFile(filepath.Join(dir, "index.jsonl"), os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if _, err := file.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rewriteIndexFile(t *testing.T, dir, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "index.jsonl"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readIndexFile(t *testing.T, dir string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "index.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestFileSystemJSONStore_RecoversTornFinalRecord(t *testing.T) {
+	dir := t.TempDir()
+	store := newFileSystemJSONStore(t, dir)
+	ctx := context.Background()
+	const sessionID = "session-torn"
+	first, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":1}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash mid-append: a partial record with no terminating newline.
+	appendToIndexFile(t, dir, `{"checkpointInfo":{"sessionId":"`+sessionID)
+
+	reopened := newFileSystemJSONStore(t, dir)
+	got, err := reopened.RetrieveCheckpoint(ctx, sessionID, first)
+	if err != nil {
+		t.Fatalf("retrieve checkpoint after torn record: %v", err)
+	}
+	if string(got) != `{"step":1}` {
+		t.Errorf("data mismatch: %s", got)
+	}
+	// The repaired index must accept further commits and keep records separate.
+	second, err := reopened.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":2}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	final := newFileSystemJSONStore(t, dir)
+	index, err := final.RetrieveIndex(ctx, sessionID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(index, []workflow.CheckpointInfo{first, second}) {
+		t.Fatalf("index after repair = %v, want both checkpoints", index)
+	}
+	if _, err := final.RetrieveCheckpoint(ctx, sessionID, second); err != nil {
+		t.Fatalf("retrieve second checkpoint: %v", err)
+	}
+}
+
+func TestFileSystemJSONStore_RepairsMissingTrailingNewline(t *testing.T) {
+	dir := t.TempDir()
+	store := newFileSystemJSONStore(t, dir)
+	ctx := context.Background()
+	const sessionID = "session-newline"
+	first, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":1}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":2}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Strip the final newline, as if the last append lost its terminator.
+	indexData := readIndexFile(t, dir)
+	if !strings.HasSuffix(indexData, "\n") {
+		t.Fatalf("index file should end with a newline")
+	}
+	rewriteIndexFile(t, dir, strings.TrimSuffix(indexData, "\n"))
+
+	reopened := newFileSystemJSONStore(t, dir)
+	index, err := reopened.RetrieveIndex(ctx, sessionID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(index, []workflow.CheckpointInfo{first, second}) {
+		t.Fatalf("index = %v, want both checkpoints", index)
+	}
+	third, err := reopened.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":3}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every record must still parse: the repaired file ends with a newline,
+	// so the next append cannot fuse two records into one line.
+	entries := readIndexLines(t, dir)
+	if len(entries) != 3 {
+		t.Fatalf("index entries = %d, want 3", len(entries))
+	}
+	if !strings.HasSuffix(readIndexFile(t, dir), "\n") {
+		t.Errorf("repaired index file should end with a newline")
+	}
+	final := newFileSystemJSONStore(t, dir)
+	got, err := final.RetrieveCheckpoint(ctx, sessionID, third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != `{"step":3}` {
+		t.Errorf("data mismatch: %s", got)
+	}
+}
+
+func TestFileSystemJSONStore_SkipsBlankIndexLines(t *testing.T) {
+	dir := t.TempDir()
+	store := newFileSystemJSONStore(t, dir)
+	ctx := context.Background()
+	const sessionID = "session-blank"
+	first, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":1}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":2}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rewrite the index inserting blank lines between and after records.
+	lines := strings.Split(strings.TrimSuffix(readIndexFile(t, dir), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("index lines = %d, want 2", len(lines))
+	}
+	rewriteIndexFile(t, dir, lines[0]+"\n\n"+lines[1]+"\n\n")
+
+	reopened := newFileSystemJSONStore(t, dir)
+	index, err := reopened.RetrieveIndex(ctx, sessionID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(index, []workflow.CheckpointInfo{first, second}) {
+		t.Fatalf("index = %v, want both checkpoints", index)
+	}
+}
+
+func TestFileSystemJSONStore_RejectsCorruptedMiddleRecord(t *testing.T) {
+	dir := t.TempDir()
+	store := newFileSystemJSONStore(t, dir)
+	ctx := context.Background()
+	const sessionID = "session-corrupt"
+	if _, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":1}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":2}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A malformed record in the middle of the file is real corruption.
+	lines := strings.Split(strings.TrimSuffix(readIndexFile(t, dir), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("index lines = %d, want 2", len(lines))
+	}
+	rewriteIndexFile(t, dir, lines[0]+"\nnot-json\n"+lines[1]+"\n")
+
+	_, err := checkpoint.NewFileSystemJSONStore(dir)
+	if err == nil {
+		t.Fatalf("expected an error for a corrupted middle record, got nil")
+	}
+	if !strings.Contains(err.Error(), "index corrupted") {
+		t.Fatalf("error = %v, want an index corrupted error", err)
+	}
+}
+
+// TestFileSystemJSONStore_LoadsLargeIndex ensures a store whose index exceeds
+// the 1 MiB buffer the previous loader's scanner was limited to still opens.
+func TestFileSystemJSONStore_LoadsLargeIndex(t *testing.T) {
+	const sessionID = "session-large"
+	const entries = 20000
+
+	dir := t.TempDir()
+	var index strings.Builder
+	for i := 0; i < entries; i++ {
+		fmt.Fprintf(&index, `{"checkpointInfo":{"sessionId":%q,"checkpointId":"cp-%06d"}}`+"\n", sessionID, i)
+	}
+	if index.Len() <= 1<<20 {
+		t.Fatalf("index is only %d bytes; it must exceed the old 1 MiB buffer", index.Len())
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.jsonl"), []byte(index.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newFileSystemJSONStore(t, dir)
+	got, err := store.RetrieveIndex(context.Background(), sessionID, nil)
+	if err != nil {
+		t.Fatalf("retrieve index: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != entries {
+		t.Fatalf("index entries = %d, want %d", len(got), entries)
+	}
+	if got[0].CheckpointID != "cp-000000" || got[entries-1].CheckpointID != "cp-019999" {
+		t.Fatalf("index order changed: first %q, last %q", got[0].CheckpointID, got[entries-1].CheckpointID)
+	}
+}
