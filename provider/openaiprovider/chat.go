@@ -318,7 +318,7 @@ func buildCompletionParams(model string, messages []*message.Message, opts []age
 				}
 				params.ResponseFormat.OfJSONSchema = &shared.ResponseFormatJSONSchemaParam{
 					JSONSchema: shared.ResponseFormatJSONSchemaJSONSchemaParam{
-						Name:   frmt.Name,
+						Name:   responseFormatName(frmt.Name),
 						Schema: wireSchema,
 					},
 				}
@@ -628,6 +628,32 @@ func sanitizeAuthorName(name string) string {
 			if n >= maxLen {
 				break
 			}
+		}
+	}
+	return b.String()
+}
+
+// responseFormatName returns a JSON schema response format name accepted by the
+// Chat Completions and Responses APIs, which only allow a-z, A-Z, 0-9,
+// underscores and dashes, up to 64 characters. Names derived from Go types,
+// such as "[]string" or "page[int]", would otherwise be rejected by the
+// service. Each disallowed character is replaced with an underscore, as
+// Microsoft.Extensions.AI does when deriving a schema name from a type, and an
+// empty name falls back to "json_schema" as in the .NET OpenAI chat clients.
+func responseFormatName(name string) string {
+	if name == "" {
+		return "json_schema"
+	}
+	const maxLen = 64
+	var b strings.Builder
+	for _, r := range name {
+		if b.Len() >= maxLen {
+			break
+		}
+		if r == '_' || r == '-' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
 		}
 	}
 	return b.String()

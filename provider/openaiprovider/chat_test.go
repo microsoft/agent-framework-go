@@ -18,6 +18,7 @@ import (
 
 	"github.com/microsoft/agent-framework-go/agent"
 	"github.com/microsoft/agent-framework-go/agent/harness/toolautocall"
+	"github.com/microsoft/agent-framework-go/format"
 	"github.com/microsoft/agent-framework-go/format/jsonformat"
 	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/internal/messagetest"
@@ -545,6 +546,85 @@ func TestStructuredOutputUsesFirstUnwrappedJSONValue(t *testing.T) {
 		property: "value", propertyType: "integer", response: `{"value":42} {"value":99}`,
 		newTarget: func() any { return new(payload) }, want: &payload{Value: 42},
 	})
+}
+
+func TestResponseFormatNameMatchesWirePattern(t *testing.T) {
+	type page[T any] struct {
+		Items []T `json:"items"`
+	}
+	type payload struct {
+		Value int `json:"value"`
+	}
+	// Structured output for a slice target wraps the schema but keeps the Go type name.
+	slice, err := jsonformat.WrapNonObjectSchema(jsonformat.MustFor[[]string]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := func(name string) format.ResponseFormat {
+		f := jsonformat.MustFor[payload]()
+		f.Name = name
+		return f
+	}
+	for _, tc := range []struct {
+		name   string
+		format format.ResponseFormat
+		want   string
+	}{
+		{name: "slice", format: slice, want: "__string"},
+		{name: "generic", format: jsonformat.MustFor[page[int]](), want: "page_int_"},
+		{name: "empty", format: named(""), want: "json_schema"},
+		{name: "long", format: named(strings.Repeat("a", 70)), want: strings.Repeat("a", 64)},
+		{name: "valid", format: named("my-schema_1"), want: "my-schema_1"},
+	} {
+		for _, provider := range []struct {
+			name     string
+			newAgent func(*httptest.Server) *agent.Agent
+		}{
+			{name: "chat", newAgent: newTestClient},
+			{name: "responses", newAgent: func(server *httptest.Server) *agent.Agent {
+				return newTestResponsesClient(server, "gpt-4o-mini")
+			}},
+		} {
+			t.Run(tc.name+"/"+provider.name, func(t *testing.T) {
+				var got string
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var request struct {
+						ResponseFormat struct {
+							JSONSchema struct {
+								Name string `json:"name"`
+							} `json:"json_schema"`
+						} `json:"response_format"`
+						Text struct {
+							Format struct {
+								Name string `json:"name"`
+							} `json:"format"`
+						} `json:"text"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+						t.Errorf("decode request: %v", err)
+					}
+					got = request.ResponseFormat.JSONSchema.Name
+					if provider.name == "responses" {
+						got = request.Text.Format.Name
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if provider.name == "chat" {
+						_, _ = io.WriteString(w, `{"id":"chatcmpl-test","object":"chat.completion","created":1727888631,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}`)
+					} else {
+						_, _ = io.WriteString(w, `{"id":"resp_001","object":"response","created_at":1741892091,"status":"completed","model":"gpt-4o-mini","output":[]}`)
+					}
+				}))
+				defer server.Close()
+
+				if _, err := provider.newAgent(server).RunText(t.Context(), "hello", agent.WithResponseFormat(tc.format)).Collect(); err != nil {
+					t.Fatal(err)
+				}
+				if got != tc.want {
+					t.Errorf("response format name = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	}
 }
 
 func testStructuredOutputEndToEnd(t *testing.T, tc structuredOutputCase) {
