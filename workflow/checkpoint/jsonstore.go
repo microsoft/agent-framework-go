@@ -19,12 +19,16 @@ import (
 
 var _ Store[json.RawMessage] = (*FileSystemJSONStore)(nil)
 
-// FileSystemJSONStore provides a file system-based implementation of a JSON [Store],
-// that persists checkpoint data and index information to disk using JSON files.
+// FileSystemJSONStore is a [Store] that persists checkpoints and their index
+// as JSON files in a root directory.
 //
-// The store writes checkpoint files to a specified directory and maintains an
-// index file for retrieval. It is intended for durable, process-exclusive
-// checkpoint persistence. Instances are not safe for concurrent use by multiple
+// The caller must protect the root directory and its contents from untrusted
+// writers. The store is primarily for local development; use it in production
+// only when filesystem access controls enforce the application's trust
+// boundary. See the Security section in the package overview.
+//
+// The store is intended for durable, process-exclusive checkpoint persistence.
+// Instances are not safe for concurrent use by multiple
 // goroutines without external synchronization. Call [FileSystemJSONStore.Close]
 // when the store is no longer needed to release file handles and the process
 // lock.
@@ -36,7 +40,7 @@ type FileSystemJSONStore struct {
 	checkpointIndex map[workflow.CheckpointInfo]struct{}
 }
 
-// NewFileSystemJSONStore creates a FileSystemJSONStore that uses rootDir for
+// NewFileSystemJSONStore creates a [FileSystemJSONStore] that uses rootDir for
 // checkpoint storage. The directory is created if it does not exist.
 //
 // An error is returned if rootDir cannot be created or resolved, if the store is

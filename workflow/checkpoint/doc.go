@@ -3,4 +3,14 @@
 // Package checkpoint provides checkpoint storage and management for workflow
 // runs, enabling restartability and time-travel resume. It includes an
 // in-memory manager and a filesystem-backed JSON store.
+//
+// # Security
+//
+// The application must enforce access controls for both built-in and custom
+// checkpoint stores. Authenticate callers and restrict reads and writes to
+// authorized users and services.
+//
+// Never restore a checkpoint if its source is untrusted or its contents may
+// have been tampered with. A tampered checkpoint can cause a workflow to take
+// unauthorized actions, including running tools.
 package checkpoint
