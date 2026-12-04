@@ -265,6 +265,7 @@ func TestAGUIHandlerMapsSpecifiedPattern(t *testing.T) {
 
 func newToolCallingPortAgent(tools ...tool.Tool) *agent.Agent {
 	return agent.New(agent.ProviderConfig{
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 		Run: func(_ context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
 				id := aguiEvents.GenerateMessageID()
@@ -313,7 +314,6 @@ func newToolCallingPortAgent(tools ...tool.Tool) *agent.Agent {
 		},
 	}, agent.Config{
 		Name: "base-agent", Description: "A base agent for tool testing", Tools: tools,
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
 	})
 }
 

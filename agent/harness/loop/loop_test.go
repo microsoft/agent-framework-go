@@ -260,7 +260,7 @@ func TestLoop_AutoApprovalPreservesHistoryWithoutDuplicatingInput(t *testing.T) 
 				return textUpdates("answer")
 			})
 			provider := capture.provider()
-			provider.Middlewares = []agent.Middleware{toolautocall.New(toolautocall.Config{})}
+			provider.RunLoop = toolautocall.New(toolautocall.Config{})
 			a := agent.New(provider, agent.Config{
 				Tools: []tool.Tool{tool.ApprovalRequiredFunc(functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
 					toolCalls++
@@ -921,7 +921,7 @@ func collectLoopPort(t *testing.T, capture *captureAgent, cfg loop.Config, promp
 	if _, ok := agent.GetOption(opts, agent.WithSession); !ok {
 		opts = append(slices.Clone(opts), agent.WithSession(&agent.Session{}))
 	}
-	response, err := agent.ResponseStream(loop.New(cfg).Run(inner, t.Context(), []*message.Message{message.NewText(prompt)}, opts...)).Collect()
+	response, err := agent.ResponseStream(loop.New(cfg).Agent(inner, t.Context(), []*message.Message{message.NewText(prompt)}, opts...)).Collect()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -929,7 +929,7 @@ func collectLoopPort(t *testing.T, capture *captureAgent, cfg loop.Config, promp
 }
 
 func TestLoopConstructor_ValidArguments(t *testing.T) {
-	if middleware := loop.New(loop.Config{Evaluators: []loop.Evaluator{loopWhile(func(*loop.Context) bool { return false })}}); middleware == nil {
+	if middleware := loop.New(loop.Config{Evaluators: []loop.Evaluator{loopWhile(func(*loop.Context) bool { return false })}}); middleware.Agent == nil {
 		t.Fatal("valid constructor returned nil")
 	}
 }
@@ -1408,7 +1408,7 @@ func TestLoopStreaming_UsageFromEveryIteration(t *testing.T) {
 	})
 	var response agent.Response
 	cfg := loop.Config{Evaluators: []loop.Evaluator{loopWhile(func(ctx *loop.Context) bool { return ctx.Iteration < 3 })}}
-	for update, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for update, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1426,7 +1426,7 @@ func TestLoopStreaming_StreamsEveryIteration(t *testing.T) {
 	})
 	var texts []string
 	cfg := loop.Config{Evaluators: []loop.Evaluator{loopWhile(func(ctx *loop.Context) bool { return ctx.Iteration < 3 })}}
-	for update, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for update, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1442,7 +1442,7 @@ func TestLoopStreaming_GlobalCap(t *testing.T) {
 		return textUpdates("chunk " + strconv.Itoa(i))
 	})
 	cfg := loop.Config{MaxIterations: new(4), Evaluators: []loop.Evaluator{loopWhile(func(*loop.Context) bool { return true })}}
-	for _, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for _, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1455,7 +1455,7 @@ func TestLoopStreaming_GlobalCap(t *testing.T) {
 func TestLoopStreaming_ContinueWithoutFeedback(t *testing.T) {
 	c := newCaptureAgent(func(int, []*message.Message) []*agent.ResponseUpdate { return textUpdates("ack") })
 	cfg := loop.Config{Evaluators: []loop.Evaluator{loopWhile(func(ctx *loop.Context) bool { return ctx.Iteration < 2 })}}
-	for _, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for _, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1470,7 +1470,7 @@ func TestLoopStreaming_PendingApprovalStops(t *testing.T) {
 		return []*agent.ResponseUpdate{{Role: message.RoleAssistant, Contents: message.Contents{&message.ToolApprovalRequestContent{RequestID: "req1", ToolCall: &message.FunctionCallContent{CallID: "call1", Name: "MyTool"}}}}}
 	})
 	cfg := loop.Config{Evaluators: []loop.Evaluator{loopWhile(func(*loop.Context) bool { return true })}}
-	for _, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for _, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("go")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1489,7 +1489,7 @@ func TestLoopStreaming_ExcludedFeedbackStillSent(t *testing.T) {
 		return loop.Stop(), nil
 	})}}
 	var texts []string
-	for update, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for update, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1531,7 +1531,7 @@ func TestLoopStreaming_SurfacesFeedbackBeforeReinvocationWithIDs(t *testing.T) {
 		return loop.Stop(), nil
 	})}}
 	var updates []*agent.ResponseUpdate
-	for update, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for update, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1561,7 +1561,7 @@ func TestLoopStreaming_ExplicitMessagesGenerateMessageIDAndInheritResponseID(t *
 		return loop.Stop(), nil
 	})}}
 	var updates []*agent.ResponseUpdate
-	for update, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for update, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1590,7 +1590,7 @@ func TestLoopStreaming_EmptyInnerIterationGeneratesFeedbackResponseID(t *testing
 		return loop.Stop(), nil
 	})}}
 	var updates []*agent.ResponseUpdate
-	for update, err := range loop.New(cfg).Run(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
+	for update, err := range loop.New(cfg).Agent(c.provider().Run, t.Context(), []*message.Message{message.NewText("original")}, agent.WithSession(&agent.Session{}), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}

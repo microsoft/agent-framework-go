@@ -95,16 +95,15 @@ func NewChatCompletionsAgent(oclient openai.Client, config AgentConfig) *agent.A
 	if config.ToolAutoCall != nil {
 		autoCall = *config.ToolAutoCall
 	}
-	providerMiddlewares := []agent.Middleware{toolautocall.New(autoCall)}
 	return agent.New(agent.ProviderConfig{
 		ProviderName: cmp.Or(config.ProviderName, "openai"),
 		Run: modelcall.Wrap(c.run, func(options []agent.Option) string {
 			params, _ := agent.GetOption(options, ChatCompletionNewParams)
 			return cmp.Or(params.Model, config.Model)
 		}),
-		Middlewares: providerMiddlewares,
-		Format:      c.formatOf,
-		Unmarshal:   c.unmarshal,
+		RunLoop:   toolautocall.New(autoCall),
+		Format:    c.formatOf,
+		Unmarshal: c.unmarshal,
 	}, config.Config)
 }
 

@@ -32,7 +32,7 @@ func main() {
 			Config: agent.Config{
 				Name: "Joker",
 				Middlewares: []agent.Middleware{
-					guardrailMiddleware{},
+					agent.Hooks{Agent: guardrail},
 					logger,
 				},
 			},
@@ -46,9 +46,7 @@ func main() {
 	demo.Response(resp, err)
 }
 
-type guardrailMiddleware struct{}
-
-func (guardrailMiddleware) Run(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+func guardrail(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 	for _, msg := range messages {
 		if strings.Contains(strings.ToLower(msg.String()), "harmful") {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {

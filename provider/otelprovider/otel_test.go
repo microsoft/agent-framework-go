@@ -409,7 +409,7 @@ func TestOtel_AutoWire_NonModelRunPreservesAbsentOptions(t *testing.T) {
 		}
 	}
 	middleware := otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{})
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("hi")}) {
+	for _, err := range middleware.Agent(next, t.Context(), []*message.Message{message.NewText("hi")}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -860,7 +860,7 @@ func TestOtel_ModelTracing_NestedAgentsUseOwnConfiguration(t *testing.T) {
 					modelcall.RecordResponse(ctx, "served-parent", fmt.Sprintf("parent-%d", calls))
 					return runner.Run(ctx, messages, options...)
 				}, func([]agent.Option) string { return "parent-model" }),
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
 				Name:  "Parent",
 				Tools: []tool.Tool{agenttool.New(child, agenttool.Config{})},
@@ -1175,7 +1175,7 @@ func TestOtel_Run_DoesNotRecordUnreportedTokenUsage(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1199,7 +1199,7 @@ func TestOtel_Run_DoesNotRecordEmptyUsageContent(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1225,7 +1225,7 @@ func TestOtel_Run_DoesNotRecordTokenMetricForOptionalCountersOnly(t *testing.T) 
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1249,7 +1249,7 @@ func TestOtel_Run_MetricErrorAttributes(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if !errors.Is(err, testErr) {
 			t.Fatalf("middleware error = %v, want %v", err, testErr)
 		}
@@ -1303,7 +1303,7 @@ func TestOtel_Run_RecordsMetricsOnEarlyBreak(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1334,7 +1334,7 @@ func TestOtel_Run_CreatesSpan(t *testing.T) {
 
 	messages := []*message.Message{message.NewText("test message")}
 
-	seq := mw.Run(next, t.Context(), messages)
+	seq := mw.Agent(next, t.Context(), messages)
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1561,7 +1561,7 @@ func TestOtel_Run_RecordsError(t *testing.T) {
 
 	messages := []*message.Message{message.NewText("test message")}
 
-	seq := mw.Run(next, t.Context(), messages)
+	seq := mw.Agent(next, t.Context(), messages)
 	for _, err := range seq {
 		if !errors.Is(err, testErr) {
 			t.Fatalf("middleware error = %v, want %v", err, testErr)
@@ -1619,7 +1619,7 @@ func TestOtel_Run_CustomSourceName(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1648,7 +1648,7 @@ func TestOtel_Run_DefaultSourceName(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1679,7 +1679,7 @@ func TestOtel_Run_PropagatesContext(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1718,7 +1718,7 @@ func TestOtel_Run_HandlesMultipleUpdates(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1745,8 +1745,8 @@ func TestOtel_Run_EmitsExecuteToolSpanForAutocall(t *testing.T) {
 		source     string
 		wantSource string
 	}{
-		{name: "middleware fallback", middleware: true, wantSource: "test-source"},
-		{name: "explicit override", middleware: true, explicit: true, source: "tool-source", wantSource: "tool-source"},
+		{name: "agent and function hooks", middleware: true, wantSource: "test-source"},
+		{name: "separate function hook source", middleware: true, explicit: true, source: "tool-source", wantSource: "tool-source"},
 		{name: "tool only", explicit: true, source: "tool-source", wantSource: "tool-source"},
 		{name: "default source", explicit: true, wantSource: "github.com/microsoft/agent-framework-go"},
 		{name: "disabled"},
@@ -1775,26 +1775,25 @@ func TestOtel_Run_EmitsExecuteToolSpanForAutocall(t *testing.T) {
 						return "sunny", nil
 					},
 				)
-				var middlewares []agent.Middleware
+				var hooks agent.Hooks
 				var wantSpans int
 				if tc.middleware {
-					middlewares = append(middlewares, otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"}))
+					hooks = otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"})
 					wantSpans++
 				}
-				var config toolautocall.Config
 				if tc.explicit {
-					config.Tracer = otelprovider.NewToolTracer(tc.source)
+					hooks.Function = otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: tc.source}).Function
 				}
 				if tc.wantSource != "" {
 					wantSpans++
 				}
-				middlewares = append(middlewares, toolautocall.New(config))
 				a := agent.New(agent.ProviderConfig{
-					Run: runner.Run,
+					Run:     runner.Run,
+					RunLoop: toolautocall.New(toolautocall.Config{}),
 				}, agent.Config{
 					ID:          "test-agent-id",
 					Name:        "test-agent",
-					Middlewares: middlewares,
+					Middlewares: []agent.Middleware{hooks},
 					Tools:       []tool.Tool{getWeather},
 				})
 
@@ -1880,12 +1879,12 @@ func TestOtel_Run_ExecuteToolSpan_EmptyCallIDFallsBackToUnknown(t *testing.T) {
 	)
 
 	a := agent.New(agent.ProviderConfig{
-		Run: runner.Run,
+		Run:     runner.Run,
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}, agent.Config{
 		Name: "test-agent",
 		Middlewares: []agent.Middleware{
 			otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"}),
-			toolautocall.New(toolautocall.Config{}),
 		},
 		Tools: []tool.Tool{getWeather},
 	})
@@ -1913,13 +1912,14 @@ func TestOtel_Run_ExecuteToolSpan_EmptyCallIDFallsBackToUnknown(t *testing.T) {
 func TestOtel_Run_ExecuteToolSpan_SetsErrorTypeOnToolError(t *testing.T) {
 	toolErr := errors.New("tool failure")
 	for _, tc := range []struct {
-		name    string
-		err     error
-		panic   bool
-		wantErr error
+		name       string
+		err        error
+		panicValue any
+		wantErr    error
 	}{
 		{name: "error", err: toolErr, wantErr: toolErr},
-		{name: "panic", err: toolErr, panic: true, wantErr: fmt.Errorf("tool execution panic: %w", toolErr)},
+		{name: "panic error", panicValue: toolErr, wantErr: fmt.Errorf("tool execution panic: %w", toolErr)},
+		{name: "panic value", panicValue: "failure", wantErr: errors.New("tool execution panic: failure")},
 		{name: "cancellation", err: context.Canceled, wantErr: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1939,24 +1939,38 @@ func TestOtel_Run_ExecuteToolSpan_SetsErrorTypeOnToolError(t *testing.T) {
 			failingTool := functool.MustNew(
 				functool.Config{Name: "failing_tool"},
 				func(ctx context.Context, args struct{}) (string, error) {
-					if tc.panic {
-						panic(tc.err)
+					if tc.panicValue != nil {
+						panic(tc.panicValue)
 					}
 					return "", tc.err
 				},
 			)
+			var panicSeen any
+			outer := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, _ *agent.FunctionInvocationContext) (any, error) {
+				defer func() {
+					if p := recover(); p != nil {
+						panicSeen = p
+						panic(p)
+					}
+				}()
+				return next(ctx)
+			}}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run,
+				Run:     runner.Run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
 				Name: "test-agent",
 				Middlewares: []agent.Middleware{
+					outer,
 					otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"}),
-					toolautocall.New(toolautocall.Config{}),
 				},
 				Tools: []tool.Tool{failingTool},
 			})
 			if _, err := a.RunText(t.Context(), "go").Collect(); err != nil {
 				t.Fatal(err)
+			}
+			if panicSeen != tc.panicValue {
+				t.Fatalf("outer middleware saw panic %v, want %v", panicSeen, tc.panicValue)
 			}
 			executeToolSpan := findSpanByOperation(t, exporter.GetSpans(), "execute_tool")
 			attrs := make(map[string]string)
@@ -1969,8 +1983,8 @@ func TestOtel_Run_ExecuteToolSpan_SetsErrorTypeOnToolError(t *testing.T) {
 			if executeToolSpan.Status.Code != codes.Error || executeToolSpan.Status.Description != tc.wantErr.Error() {
 				t.Errorf("span status = %+v, want error %q", executeToolSpan.Status, tc.wantErr)
 			}
-			if !slices.ContainsFunc(executeToolSpan.Events, func(event sdktrace.Event) bool { return event.Name == "exception" }) {
-				t.Error("expected execute_tool span to have an exception event")
+			if events := executeToolSpan.Events; len(events) != 1 || events[0].Name != "exception" {
+				t.Errorf("execute_tool events = %v, want one exception", events)
 			}
 		})
 	}
@@ -2004,7 +2018,7 @@ func TestOtel_Run_HandlesEarlyBreak(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 
 	count := 0
 	for _, err := range seq {
@@ -2040,7 +2054,7 @@ func TestOtel_Run_UnknownProviderWhenNoMetadata(t *testing.T) {
 	}
 
 	// Use context without metadata
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -2081,7 +2095,7 @@ func TestOtel_Run_RecordsMultipleErrors(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	wantErrors := []error{err1, err2}
 	for _, err := range seq {
 		if callCount >= len(wantErrors) {

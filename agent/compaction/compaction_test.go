@@ -1149,7 +1149,7 @@ func TestNewProvider_MiddlewarePassesThroughWithoutSession(t *testing.T) {
 			t.Error("downstream options changed")
 		}
 	}).AddText("done").Build()}
-	response, err := agent.ResponseStream(agent.ContextProviderMiddleware(provider).Run(runner.Run, t.Context(), messages, options...)).Collect()
+	response, err := agent.ResponseStream(agent.ContextProviderMiddleware(provider)(runner.Run, t.Context(), messages, options...)).Collect()
 	if err != nil {
 		t.Fatal(err)
 	}

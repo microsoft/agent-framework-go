@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/microsoft/agent-framework-go/agent"
-	"github.com/microsoft/agent-framework-go/agent/harness/toolautocall"
 	"github.com/microsoft/agent-framework-go/internal/modelcall"
 	"github.com/microsoft/agent-framework-go/internal/telemetry"
 	"github.com/microsoft/agent-framework-go/message"
@@ -40,17 +39,19 @@ type MiddlewareConfig struct {
 // to agent runs, function tools, and supported model-adapter calls.
 // Set [MiddlewareConfig.DisableModelTracing] to omit model-call instrumentation.
 //
-// Tool tracing is supplied through [toolautocall.WithTracer] on the run context.
-// An explicit [toolautocall.Config.Tracer] takes precedence over the injected tracer.
-func NewMiddleware(cfg MiddlewareConfig) agent.Middleware {
+// The function hook traces invocations that reach it, including tools executed
+// by a provider. Register it before hooks that can short-circuit to trace those
+// invocations too. To trace only tools, register just its [agent.Hooks.Function].
+func NewMiddleware(cfg MiddlewareConfig) agent.Hooks {
 	name := cmp.Or(cfg.SourceName, defaultSourceName)
 	operationDuration, tokenUsage := newClientMetrics(otel.Meter(name))
-	return &mw{
+	m := &mw{
 		tracer:              otel.Tracer(name),
 		operationDuration:   operationDuration,
 		tokenUsage:          tokenUsage,
 		disableModelTracing: cfg.DisableModelTracing,
 	}
+	return agent.Hooks{Agent: m.Run, Function: m.traceTool}
 }
 
 func newClientMetrics(meter metric.Meter) (genaiconv.ClientOperationDuration, genaiconv.ClientTokenUsage) {
@@ -104,7 +105,6 @@ func (m *mw) Run(next agent.RunFunc, ctx context.Context, messages []*message.Me
 			attrs = append(attrs, semconv.GenAIAgentDescription(a.Description()))
 		}
 		ctx, span := m.tracer.Start(ctx, name, trace.WithTimestamp(start), trace.WithAttributes(attrs...))
-		ctx = toolautocall.WithTracer(ctx, toolTracer{tracer: m.tracer})
 		if !m.disableModelTracing {
 			ctx = modelcall.WithDecorator(ctx, m.modelRun)
 		}

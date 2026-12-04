@@ -901,10 +901,10 @@ func TestAgent_StructuredOutput_WithAutomaticTools(t *testing.T) {
 					}
 					a := agent.New(agent.ProviderConfig{
 						Run: runner.Run,
-						Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{
+						RunLoop: toolautocall.New(toolautocall.Config{
 							AllowConcurrentInvocations:         tc.concurrent,
 							MaximumConsecutiveErrorsPerRequest: new(0),
-						})},
+						}),
 						Format: func(v any) (responseformat.ResponseFormat, error) {
 							formatCalls++
 							return jsonformat.ForType(reflect.TypeOf(v))
@@ -1013,12 +1013,11 @@ func TestAgent_StructuredOutput_WithMessageInjection(t *testing.T) {
 			for _, stream := range []bool{false, true} {
 				for _, perCallHistory := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/ids=%s/stream=%t/per-call-history=%t", tc.name, ids, stream, perCallHistory), func(t *testing.T) {
-						injection := &agent.MessageInjector{}
 						session := agenttest.CreateSession()
 						output := reflect.New(reflect.TypeOf(tc.want)).Interface()
 						var calls, formatCalls, unmarshalCalls int
 						a := agent.New(agent.ProviderConfig{
-							Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+							RunLoop: toolautocall.New(toolautocall.Config{}),
 							Run: func(_ context.Context, _ []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 								return func(yield func(*agent.ResponseUpdate, error) bool) {
 									if _, ok := agent.GetOption(options, agent.WithResponseFormat); !ok {
@@ -1030,7 +1029,7 @@ func TestAgent_StructuredOutput_WithMessageInjection(t *testing.T) {
 									payload := tc.payloads[calls]
 									calls++
 									if calls == 1 {
-										if err := injection.EnqueueMessages(session, message.NewText("revise the answer")); err != nil {
+										if err := session.EnqueueMessages(message.NewText("revise the answer")); err != nil {
 											t.Fatal(err)
 										}
 									}
@@ -1084,7 +1083,7 @@ func TestAgent_StructuredOutput_WithMessageInjection(t *testing.T) {
 								return f.UnmarshalStructuredOutput(data, v)
 							},
 						}, agent.Config{
-							MessageInjector:                         injection,
+							EnableMessageInjection:                  true,
 							RequirePerServiceCallHistoryPersistence: perCallHistory,
 						})
 						response, err := a.RunText(t.Context(), "answer", agent.WithSession(session), agent.Stream(stream), agent.WithStructuredOutput(output)).Collect()
@@ -1126,7 +1125,6 @@ func TestAgent_StructuredOutput_WithMessageInjection(t *testing.T) {
 func TestAgent_StructuredOutput_MessageInjectionWithoutOutput(t *testing.T) {
 	for _, explicitNil := range []bool{false, true} {
 		t.Run(fmt.Sprintf("explicit-nil=%t", explicitNil), func(t *testing.T) {
-			injection := &agent.MessageInjector{}
 			session := agenttest.CreateSession()
 			var calls, updates int
 			a := agent.New(agent.ProviderConfig{
@@ -1134,14 +1132,14 @@ func TestAgent_StructuredOutput_MessageInjectionWithoutOutput(t *testing.T) {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
 						calls++
 						if calls == 1 {
-							if err := injection.EnqueueMessages(session, message.NewText("injected")); err != nil {
+							if err := session.EnqueueMessages(message.NewText("injected")); err != nil {
 								t.Fatal(err)
 							}
 							yield(&agent.ResponseUpdate{Contents: message.Contents{&message.TextContent{Text: "reply"}}}, nil)
 						}
 					}
 				},
-			}, agent.Config{MessageInjector: injection})
+			}, agent.Config{EnableMessageInjection: true})
 			options := []agent.Option{agent.WithSession(session), agent.Stream(true)}
 			if explicitNil {
 				options = append(options, agent.WithStructuredOutput(nil))
