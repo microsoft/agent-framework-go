@@ -5,9 +5,11 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"slices"
 
+	"github.com/microsoft/agent-framework-go/internal/agentopts"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/tool"
 )
@@ -28,6 +30,8 @@ type Hooks struct {
 	// Agent wraps the entire run, before history and context providers.
 	Agent RunHook
 	// Provider wraps each call the agent makes to the provider.
+	// With automatic tool invocation, it can omit function declarations or
+	// add hosted tools, but it cannot add or replace a function declaration.
 	Provider RunHook
 	// Function wraps the execution of a local function tool.
 	Function FunctionHook
@@ -187,18 +191,55 @@ func takeMiddleware(options []Option, agentOnly bool) (middlewareSet, []Option) 
 
 // Provider and function hooks are already installed when a provider hook runs.
 func checkedProviderHook(hook RunHook) RunHook {
-	return func(next RunFunc, ctx context.Context, messages []*message.Message, opts ...Option) iter.Seq2[*ResponseUpdate, error] {
+	return func(next RunFunc, ctx context.Context, messages []*message.Message, incoming ...Option) iter.Seq2[*ResponseUpdate, error] {
+		autocall := agentopts.ToolAutocallActive(ctx)
 		checkedNext := func(ctx context.Context, messages []*message.Message, opts ...Option) iter.Seq2[*ResponseUpdate, error] {
 			m, opts := takeMiddleware(opts, false)
+			var err error
 			if len(m.agent) != 0 || len(m.provider) != 0 || len(m.function) != 0 {
-				return func(yield func(*ResponseUpdate, error) bool) {
-					yield(nil, errors.New("agent: cannot add middleware from a provider hook; register it at agent scope instead"))
-				}
+				err = errors.New("agent: cannot add middleware from a provider hook; register it at agent scope instead")
+			} else if autocall {
+				err = checkProviderTools(incoming, opts)
 			}
-			return next(ctx, messages, opts...)
+			if err != nil {
+				return func(yield func(*ResponseUpdate, error) bool) { yield(nil, err) }
+			}
+			// A hook may pass a different context to the next provider hook.
+			return next(agentopts.WithToolAutocall(ctx, autocall), messages, opts...)
 		}
-		return hook(checkedNext, ctx, messages, opts...)
+		return hook(checkedNext, ctx, messages, incoming...)
 	}
+}
+
+func checkProviderTools(incoming, outgoing []Option) error {
+	registration := func(opt Option) (toolOpt, tool.SchemaTool) {
+		reg, _ := opt.(toolOpt)
+		fn, _ := reg.MAFValue().(tool.SchemaTool)
+		return reg, fn
+	}
+	remaining := make(map[toolOpt]int)
+	first := make(map[string]toolOpt)
+	for _, opt := range slices.Backward(incoming) {
+		if reg, fn := registration(opt); fn != nil {
+			remaining[reg]++
+			first[fn.Name()] = reg
+		}
+	}
+	for _, opt := range outgoing {
+		reg, fn := registration(opt)
+		if fn == nil {
+			continue
+		}
+		name := fn.Name()
+		// Autocall selects the first registration for a name. Hiding it must
+		// not promote a different implementation or approval policy.
+		if want, ok := first[name]; remaining[reg] == 0 || (ok && want != reg) {
+			return fmt.Errorf("agent: provider hook cannot add or replace function tool %q; register it at agent scope instead", name)
+		}
+		remaining[reg]--
+		delete(first, name)
+	}
+	return nil
 }
 
 func (a *Agent) pipelineForRun(messages []*message.Message, options []Option) (RunFunc, []Option, error) {

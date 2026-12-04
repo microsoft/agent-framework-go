@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/microsoft/agent-framework-go/agent"
+	"github.com/microsoft/agent-framework-go/internal/agentopts"
 	"github.com/microsoft/agent-framework-go/internal/slogx"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/tool"
@@ -51,6 +52,8 @@ type Config struct {
 	// provider requests. Request tools supplied through agent options take
 	// precedence; this collection is consulted afterward, which is useful when the
 	// provider is already configured with tool declarations out of band.
+	// While automatic invocation is enabled, a provider hook cannot advertise
+	// a function registered only here.
 	// Function middleware for the current run also applies to these tools.
 	AdditionalTools []tool.Tool
 
@@ -330,23 +333,24 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 		var updates []*agent.ResponseUpdate
 		var functionCallContents []*message.FunctionCallContent
 		messagesToSend := messages
+		callCtx := agentopts.WithToolAutocall(ctx, true)
 		for i := 0; ; i++ {
 			if err := ctx.Err(); err != nil {
 				yield(nil, err)
 				return
 			}
-			if i >= f.maximumIterationsPerRequest {
+			last := i >= f.maximumIterationsPerRequest
+			if last {
 				f.logger.Debug(ctx, "reached maximum iteration count; stopping function invocation loop", "maximumIterationsPerRequest", f.maximumIterationsPerRequest)
 				opts = prepareOptionsForLastIteration(opts)
+				tools = f.createToolsMap(opts)
 			}
-			tools := f.createToolsMap(opts)
-
 			// Reset slice without reallocating.
 			updates = updates[:0]
 			functionCallContents = functionCallContents[:0]
 			var lastYieldedUpdateIdx int
 			var conversationID *string
-			for update, err := range next(ctx, messagesToSend, opts...) {
+			for update, err := range next(callCtx, messagesToSend, opts...) {
 				if err != nil {
 					yield(nil, err)
 					return
@@ -399,7 +403,7 @@ func (f *autocall) run(next agent.RunFunc, ctx context.Context, messages []*mess
 			}
 			// If there's nothing more to do, break out of the loop and allow the handling at the
 			// end to configure the response with aggregated data from previous requests.
-			if i >= f.maximumIterationsPerRequest || requiresApproval || f.shouldTerminateLoopBasedOnHandleableFunctions(ctx, functionCallContents, tools) {
+			if last || requiresApproval || f.shouldTerminateLoopBasedOnHandleableFunctions(ctx, functionCallContents, tools) {
 				break
 			}
 

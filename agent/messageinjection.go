@@ -18,6 +18,9 @@ type pendingInjectedMessagesState struct {
 }
 
 func injectMessages(next RunFunc, ctx context.Context, messages []*message.Message, options ...Option) iter.Seq2[*ResponseUpdate, error] {
+	if token, _ := GetOption(options, WithContinuationToken); token != "" {
+		return next(ctx, messages, options...)
+	}
 	return func(yield func(*ResponseUpdate, error) bool) {
 		session, _ := GetOption(options, WithSession)
 		if session == nil {
@@ -129,9 +132,9 @@ func injectMessages(next RunFunc, ctx context.Context, messages []*message.Messa
 }
 
 // EnqueueMessages queues non-nil messages in order for the next provider call
-// with [Config.EnableMessageInjection] enabled. Messages may be queued before
-// or during a run; they remain in the session until drained. Treat queued
-// messages as read-only.
+// that accepts new input and has [Config.EnableMessageInjection] enabled.
+// Messages may be queued before or during a run. Polling or resuming a response
+// leaves them queued. Treat queued messages as read-only.
 func (s *Session) EnqueueMessages(messages ...*message.Message) error {
 	if s == nil {
 		return errors.New("agent: message injection requires a session")

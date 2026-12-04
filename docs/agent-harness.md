@@ -136,6 +136,14 @@ Providers can advertise [`tool.SchemaTool`](../tool/tool.go) implementations
 without a [`tool.FuncTool`](../tool/tool.go) implementation. Automatic invocation
 returns these declaration-only calls to the application for execution.
 
+Register function tools on the agent, in run options, or from an agent hook or
+context provider. With automatic invocation enabled, a provider hook can omit
+function declarations from a request or add hosted tools. Adding or replacing a
+function declaration returns an error before the provider is called. This
+includes advertising a function registered only in `AdditionalTools`. Omitting
+a declaration does not prevent autocall from executing the function if the
+provider requests it.
+
 Function-invocation middleware can set
 [`FunctionInvocationContext.Terminate`](../agent/middleware.go) to return tool
 results without another provider request, including after approval. Remaining
@@ -193,10 +201,12 @@ Inside a function tool, use [`agent.SessionFromContext(ctx)`](../agent/session.g
 to get the current session instead of capturing one. `session.PendingMessages()`
 returns a snapshot; undelivered messages survive session serialization.
 
-Queuing a message does not interrupt the current call. If the response requests
-tool execution or approval, the message waits so the tool result goes first.
-Otherwise the agent makes a follow-up call in the same run. Streaming yields
-updates from each call; non-streaming returns the final reply with combined usage.
+Polling or resuming a response leaves queued messages for the next call that
+accepts new input. Queuing a message does not interrupt the current call. If the
+response requests tool execution or approval, the message waits so the tool
+result goes first. Otherwise the agent makes a follow-up call in the same run.
+Streaming yields updates from each call; non-streaming returns the final reply
+with combined usage.
 
 The harness also enables per-service-call history persistence. When configuring
 an agent directly, enable `RequirePerServiceCallHistoryPersistence` to retain

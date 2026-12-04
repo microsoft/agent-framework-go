@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -810,6 +811,140 @@ func TestFunctionInvoking_DoesNotMutateInputSliceBackingArrays(t *testing.T) {
 type providerToolOption struct{ tool.Tool }
 
 func (o providerToolOption) MAFValue() any { return o.Tool }
+
+func TestFunctionInvoking_ProviderHookCanFilterFunctions(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			hidden := agent.WithTool(struct {
+				tool.FuncTool
+				weight float64
+			}{createFunc1(), math.NaN()})
+			visible := struct {
+				tool.FuncTool
+				_ []string
+			}{FuncTool: createFunc2()}
+			hosted := agenttest.NewTool("hosted", "provider tool")
+			hook := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, msgs []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				opts = slices.DeleteFunc(slices.Clone(opts), func(opt agent.Option) bool { return opt == hidden })
+				return next(ctx, msgs, append(opts, agent.WithTool(hosted), providerToolOption{visible})...)
+			}}
+			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, _ []*message.Message, opts ...agent.Option) {
+				if got := slices.Collect(agent.AllOptions(opts, agent.WithTool)); len(got) != 2 || got[0].Name() != visible.Name() || got[1] != hosted {
+					t.Fatalf("first request tools = %v, want Func2 and hosted", got)
+				}
+			}).AddFunctionCall("id", "Func1", "{}").NewTurn(func(_ context.Context, msgs []*message.Message, opts ...agent.Option) {
+				if got := msgs[len(msgs)-1].Contents[0].(*message.FunctionResultContent).Result; got != "Result 1" {
+					t.Errorf("result from hidden but registered function = %v", got)
+				}
+				if got := slices.Collect(agent.AllOptions(opts, agent.WithTool)); len(got) != 1 || got[0] != hosted {
+					t.Errorf("final request tools = %v, want only hosted", got)
+				}
+			}).AddText("done").Build()}
+			a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{
+				MaximumIterationsPerRequest: new(1),
+			})}, agent.Config{RunOptions: []agent.Option{hidden}, Tools: []tool.Tool{visible}, Middlewares: []agent.Middleware{hook}})
+			if _, err := a.RunText(t.Context(), "run", agent.Stream(stream)).Collect(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFunctionInvoking_RejectsProviderHookFunctionRegistration(t *testing.T) {
+	newLookup := func() tool.FuncTool {
+		return functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+			t.Fatal("unexpected local tool execution")
+			return "", nil
+		})
+	}
+	fn := newLookup()
+	registered := agent.WithTool(fn)
+	shadowed := agent.WithTool(newLookup())
+	hidden := agent.WithTool(newLookup())
+	for _, tc := range []struct {
+		name       string
+		runOptions []agent.Option
+		additional []tool.Tool
+		forwarded  []agent.Option
+	}{
+		{name: "unregistered function", forwarded: []agent.Option{registered}},
+		{name: "additional tool only", additional: []tool.Tool{fn}, forwarded: []agent.Option{registered}},
+		{name: "different implementation", runOptions: []agent.Option{registered}, forwarded: []agent.Option{shadowed}},
+		{name: "additional same-name declaration", runOptions: []agent.Option{registered}, forwarded: []agent.Option{registered, shadowed}},
+		{name: "duplicate declaration", runOptions: []agent.Option{registered}, forwarded: []agent.Option{registered, registered}},
+		{name: "different approval policy", runOptions: []agent.Option{registered}, forwarded: []agent.Option{agent.WithTool(tool.ApprovalRequiredFunc(fn))}},
+		{name: "caller-executed declaration", runOptions: []agent.Option{registered}, forwarded: []agent.Option{agent.WithTool(schemaOnlyTool{agenttest.NewTool("lookup", "")})}},
+		{name: "shadowed registration becomes first", runOptions: []agent.Option{registered, shadowed}, forwarded: []agent.Option{shadowed}},
+		{name: "hidden by earlier hook", runOptions: []agent.Option{hidden}, forwarded: []agent.Option{hidden}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := agent.Hooks{Provider: func(next agent.RunFunc, _ context.Context, msgs []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				opts = slices.DeleteFunc(slices.Clone(opts), func(opt agent.Option) bool { return opt == hidden })
+				return next(t.Context(), msgs, opts...)
+			}}
+			hook := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, msgs []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				return next(ctx, msgs, tc.forwarded...)
+			}}
+			provider := agent.ProviderConfig{
+				Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+					t.Fatal("provider called")
+					return nil
+				},
+				RunLoop: toolautocall.New(toolautocall.Config{AdditionalTools: tc.additional}),
+			}
+			a := agent.New(provider, agent.Config{RunOptions: tc.runOptions, Middlewares: []agent.Middleware{filter, hook}})
+			for _, stream := range []bool{false, true} {
+				_, err := a.RunText(t.Context(), "lookup", agent.Stream(stream)).Collect()
+				if err == nil || !strings.Contains(err.Error(), `function tool "lookup"`) || !strings.Contains(err.Error(), "agent scope") {
+					t.Errorf("stream=%t: got %v, want registration error naming lookup and agent scope", stream, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFunctionInvoking_ProviderHookCannotRestoreFinalRoundFunction(t *testing.T) {
+	fn := agent.WithTool(createFunc1())
+	hook := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, msgs []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		return next(ctx, msgs, fn)
+	}}
+	var calls int
+	recordCall := func(context.Context, []*message.Message, ...agent.Option) { calls++ }
+	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(recordCall).AddFunctionCall("id", "Func1", "{}").
+		NewTurn(recordCall).AddText("done").Build()}
+	a := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{
+		MaximumIterationsPerRequest: new(1),
+	})}, agent.Config{RunOptions: []agent.Option{fn}, Middlewares: []agent.Middleware{hook}})
+	if _, err := a.RunText(t.Context(), "run").Collect(); err == nil || !strings.Contains(err.Error(), `function tool "Func1"`) {
+		t.Errorf("got %v, want registration error for Func1", err)
+	}
+	if calls != 1 {
+		t.Errorf("provider calls = %d, want only the initial call", calls)
+	}
+}
+
+func TestFunctionInvoking_ProviderManagedToolRegistration(t *testing.T) {
+	fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+		return "", nil
+	})
+	hook := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, msgs []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		return next(ctx, msgs, append(slices.Clone(opts), agent.WithTool(fn))...)
+	}}
+	for _, loop := range []func(agent.RunFunc) agent.RunFunc{nil, toolautocall.New(toolautocall.Config{MaximumIterationsPerRequest: new(0)})} {
+		runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, _ []*message.Message, opts ...agent.Option) {
+			if got, _ := agent.GetOption(opts, agent.WithTool); got != fn {
+				t.Fatal("provider did not receive its local function")
+			}
+		}).AddText("done").Build()}
+		inner := agent.New(agent.ProviderConfig{Run: runner.Run, RunLoop: loop}, agent.Config{Middlewares: []agent.Middleware{hook}})
+		outer := agent.New(agent.ProviderConfig{Run: func(ctx context.Context, msgs []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			return iter.Seq2[*agent.ResponseUpdate, error](inner.Run(ctx, msgs))
+		}, RunLoop: toolautocall.New(toolautocall.Config{})}, agent.Config{})
+		if _, err := outer.RunText(t.Context(), "lookup").Collect(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestFunctionInvoking_PreparesOptionsForLastIteration(t *testing.T) {
 	fn := createFunc1()

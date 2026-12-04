@@ -28,7 +28,8 @@ type (
 	instructionsOpt      string
 	serviceIDOpt         string
 
-	toolOpt struct{ tool.Tool }
+	toolOpt   struct{ tool.Tool }
+	boxedTool struct{ tool.Tool }
 
 	toolModeOpt                 tool.ToolMode
 	streamOpt                   bool
@@ -44,9 +45,15 @@ func (o continuationTokenOpt) MAFValue() any        { return string(o) }
 func (o instructionsOpt) MAFValue() any             { return string(o) }
 func (o allowBackgroundResponsesOpt) MAFValue() any { return bool(o) }
 func (o toolModeOpt) MAFValue() any                 { return tool.ToolMode(o) }
-func (o toolOpt) MAFValue() any                     { return o.Tool }
 func (o structuredOutputOpt) MAFValue() any         { return o.any }
 func (o serviceIDOpt) MAFValue() any                { return string(o) }
+
+func (o toolOpt) MAFValue() any {
+	if box, ok := o.Tool.(*boxedTool); ok {
+		return box.Tool
+	}
+	return o.Tool
+}
 
 type sessionOpt struct{ *Session }
 
@@ -121,6 +128,11 @@ func WithStructuredOutput(v any) Option {
 
 // WithTool adds a tool to the agent run.
 func WithTool(tool tool.Tool) Option {
+	// Give the registration a stable identity even for slices or values
+	// containing NaN, which do not compare equal to themselves.
+	if v := reflect.ValueOf(tool); v.IsValid() && (!v.Comparable() || !v.Equal(v)) {
+		return toolOpt{&boxedTool{tool}}
+	}
 	return toolOpt{tool}
 }
 

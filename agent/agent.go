@@ -79,7 +79,8 @@ type Config struct {
 	RequirePerServiceCallHistoryPersistence bool
 
 	// EnableMessageInjection delivers messages queued with [Session.EnqueueMessages]
-	// on the next provider call. When false (the default), messages stay queued.
+	// on the next provider call that accepts new input. Polling or resuming a
+	// response leaves the queue untouched. When false (the default), messages stay queued.
 	// A message queued during a call does not interrupt it. It triggers a follow-up
 	// call in the same run unless tool execution or approval is pending.
 	//
@@ -535,6 +536,8 @@ func (a *Agent) handleHistoryProviderConflict(ctx context.Context, session *Sess
 }
 
 func (a *Agent) prepareRun(ctx context.Context, messages []*message.Message, options []Option) (context.Context, []*message.Message, []Option, error) {
+	// A nested run uses its own provider's loop.
+	ctx = agentopts.WithToolAutocall(ctx, false)
 	// Prepend options from agent configuration.
 	var optionsOwned bool
 	if len(a.runOptions) != 0 {

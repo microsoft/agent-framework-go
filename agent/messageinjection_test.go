@@ -58,6 +58,44 @@ func TestMessageInjection_OnlyEnabledWhenConfigured(t *testing.T) {
 	}
 }
 
+func TestMessageInjection_LeavesQueueUntouchedOnResume(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			session := new(agent.Session)
+			if err := session.EnqueueMessages(message.NewText("before")); err != nil {
+				t.Fatal(err)
+			}
+			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, msgs []*message.Message, opts ...agent.Option) {
+				if token, _ := agent.GetOption(opts, agent.WithContinuationToken); token != "resume" || len(msgs) != 0 {
+					t.Fatalf("resume received token %q and messages %v", token, messageTexts(msgs))
+				}
+				if err := session.EnqueueMessages(message.NewText("during")); err != nil {
+					t.Fatal(err)
+				}
+			}).AddText("resumed").NewTurn(func(_ context.Context, msgs []*message.Message, _ ...agent.Option) {
+				if got := messageTexts(msgs); !slices.Equal(got, []string{"fresh", "before", "during"}) {
+					t.Errorf("fresh request messages = %v", got)
+				}
+			}).AddText("done").Build()}
+			a := agent.New(agent.ProviderConfig{Run: runner.Run}, agent.Config{
+				EnableMessageInjection: true,
+				HistoryProvider:        agent.NewHistoryProvider(agent.HistoryProviderConfig{SourceID: "test"}),
+			})
+			opts := []agent.Option{agent.Stream(stream), agent.WithSession(session)}
+			if _, err := a.Run(t.Context(), nil, append(slices.Clone(opts), agent.WithContinuationToken("resume"))...).Collect(); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := session.PendingMessages()
+			if err != nil || !slices.Equal(messageTexts(pending), []string{"before", "during"}) {
+				t.Fatalf("pending after resume = %v, %v", messageTexts(pending), err)
+			}
+			if _, err := a.RunText(t.Context(), "fresh", opts...).Collect(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestMessageInjection_IncludesMessagesQueuedBeforeRun(t *testing.T) {
 	var captured []*message.Message
 	runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder(func(_ context.Context, messages []*message.Message, _ ...agent.Option) {
