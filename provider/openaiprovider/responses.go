@@ -422,22 +422,13 @@ func responsesBuildCompletionParams(config AgentConfig, messages []*message.Mess
 			}
 		case *hostedtool.CodeInterpreter:
 			var variant responses.ToolCodeInterpreterParam
-			hosted := make([]string, 0, len(tl.Inputs))
+			container := &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{}
 			for _, input := range tl.Inputs {
 				if hf, ok := input.(*message.HostedFileContent); ok {
-					hosted = append(hosted, hf.FileID)
+					container.FileIDs = append(container.FileIDs, hf.FileID)
 				}
 			}
-			if len(hosted) == 1 {
-				variant.Container.OfString = openai.String(hosted[0])
-			} else if len(hosted) > 1 {
-				variant.Container.OfCodeInterpreterToolAuto = &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{
-					FileIDs: hosted,
-				}
-			} else {
-				// Default to auto container when no files are specified
-				variant.Container.OfCodeInterpreterToolAuto = &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{}
-			}
+			variant.Container.OfCodeInterpreterToolAuto = container
 			params.Tools = append(params.Tools, responses.ToolUnionParam{
 				OfCodeInterpreter: &variant,
 			})
