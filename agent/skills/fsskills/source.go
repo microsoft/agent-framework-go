@@ -425,8 +425,11 @@ func parseYamlValue(yamlContent string, kv []int) (string, bool) {
 
 func parseYamlScalarValue(yamlContent string, kv []int) string {
 	value := yamlContent[kv[6]:kv[7]]
-	if value == "" || (value[0] != '|' && value[0] != '>') {
+	if value == "" {
 		return value
+	}
+	if value[0] != '|' && value[0] != '>' {
+		return foldYamlPlainScalarContinuation(value, yamlContent, kv)
 	}
 
 	blockLines, ok := collectIndentedBlockLines(yamlContent, kv)
@@ -435,6 +438,22 @@ func parseYamlScalarValue(yamlContent string, kv []int) string {
 	}
 
 	return foldYamlBlockScalar(value, blockLines)
+}
+
+// foldYamlPlainScalarContinuation appends any more-indented lines that follow
+// an unquoted inline value. In YAML such lines continue the plain scalar: line
+// breaks fold into single spaces and blank lines become newlines.
+func foldYamlPlainScalarContinuation(value, yamlContent string, kv []int) string {
+	continuation, ok := collectIndentedBlockLines(yamlContent, kv)
+	if !ok {
+		return value
+	}
+	lines := make([]string, 0, len(continuation)+1)
+	lines = append(lines, value)
+	for _, line := range continuation {
+		lines = append(lines, strings.TrimSpace(line))
+	}
+	return foldYamlLines(lines)
 }
 
 func parseYamlIndentedValue(yamlContent string, kv []int) (string, bool) {
