@@ -3572,6 +3572,27 @@ func TestResponsesMCPServerApprovalMode(t *testing.T) {
 	}
 }
 
+func TestResponsesCodeInterpreterTool_SingleHostedFile(t *testing.T) {
+	const input = `{
+		"model":"gpt-4o-mini",
+		"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Analyze the file"}]}],
+		"tools":[{"type":"code_interpreter","container":{"type":"auto","file_ids":["file-123"]}}],
+		"include":["code_interpreter_call.outputs"]
+	}`
+	const output = `{"id":"resp_test","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[]}`
+	server := newTestResponsesServer(t, input, output)
+	defer server.Close()
+
+	_, err := newTestResponsesClient(server, "gpt-4o-mini").RunText(t.Context(), "Analyze the file",
+		agent.WithTool(&hostedtool.CodeInterpreter{Inputs: []message.Content{
+			&message.HostedFileContent{FileID: "file-123"},
+		}}),
+	).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResponsesCodeInterpreterTool_NonStreaming(t *testing.T) {
 	const input = `
             {
