@@ -31,6 +31,37 @@ type stubTool struct {
 	name string
 }
 
+// pausableRun issues the test's initial provider update on demand. Resume
+// fixtures go through the same Agent.Run and session as the request under test.
+type pauseUpdate struct{ *agent.ResponseUpdate }
+
+func (u pauseUpdate) MAFValue() any { return u.ResponseUpdate }
+
+func pauseWith(u *agent.ResponseUpdate) agent.Option { return pauseUpdate{u} }
+
+func pausableRun(run agent.RunFunc) agent.RunFunc {
+	return func(ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		if u, ok := agent.GetOption(options, pauseWith); ok {
+			return func(yield func(*agent.ResponseUpdate, error) bool) { yield(u, nil) }
+		}
+		return run(ctx, messages, options...)
+	}
+}
+
+func pauseRun(t *testing.T, a *agent.Agent, session *agent.Session, inputs []*message.Message, u *agent.ResponseUpdate) string {
+	t.Helper()
+	for update, err := range a.Run(t.Context(), inputs, agent.WithSession(session), agent.Stream(true), agent.AllowBackgroundResponses(true), pauseWith(u)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if update.ContinuationToken != "" {
+			return update.ContinuationToken
+		}
+	}
+	t.Fatal("expected a continuation")
+	return ""
+}
+
 func TestAgentMetadata_Constructor_WithProviderName_SetsProperty(t *testing.T) {
 	var runner agenttest.Runner
 	a := agent.New(agent.ProviderConfig{
@@ -446,14 +477,6 @@ func messageStrings(messages []*message.Message) []string {
 	strings := make([]string, 0, len(messages))
 	for _, msg := range messages {
 		strings = append(strings, msg.String())
-	}
-	return strings
-}
-
-func updateStrings(updates []*agent.ResponseUpdate) []string {
-	strings := make([]string, 0, len(updates))
-	for _, update := range updates {
-		strings = append(strings, update.String())
 	}
 	return strings
 }
@@ -2300,7 +2323,7 @@ func TestAgent_PerServiceCallHistory_BackgroundPauseAndFailure(t *testing.T) {
 					return notificationErr
 				}}
 				closed := false
-				a := agent.New(agent.ProviderConfig{Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				a := agent.New(agent.ProviderConfig{Run: pausableRun(func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
 						defer func() { closed = true }()
 						if !yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "partial"}}}, nil) {
@@ -2308,7 +2331,7 @@ func TestAgent_PerServiceCallHistory_BackgroundPauseAndFailure(t *testing.T) {
 						}
 						yield(nil, serviceErr)
 					}
-				}}, agent.Config{
+				})}, agent.Config{
 					RequirePerServiceCallHistoryPersistence: true,
 					ContextProviders:                        []agent.ContextProvider{observer},
 				})
@@ -2316,7 +2339,7 @@ func TestAgent_PerServiceCallHistory_BackgroundPauseAndFailure(t *testing.T) {
 				opts := []agent.Option{agent.WithSession(session), agent.Stream(tc.stream)}
 				messages := []*message.Message{message.NewText("start")}
 				if continuation {
-					opts = append(opts, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "response-1")))
+					opts = append(opts, agent.WithContinuationToken(pauseRun(t, a, session, nil, &agent.ResponseUpdate{ContinuationToken: "response-1"})))
 					messages = nil
 				} else {
 					opts = append(opts, agent.AllowBackgroundResponses(true))
@@ -2630,26 +2653,21 @@ func TestAgent_Run_DoesNotMutateInputOptionBackingArray(t *testing.T) {
 }
 
 func TestAgent_Run_RejectsMessagesWithContinuationToken(t *testing.T) {
-	runCalled := false
-	responseBuilder := agenttest.NewResponseBuilder(
-		func(ctx context.Context, messages []*message.Message, opts ...agent.Option) {
-			runCalled = true
-		},
-	).AddText("response")
-
-	a := agenttest.New(responseBuilder.Build())
-
-	ctx := t.Context()
+	var runner agenttest.Runner
 	token := agenttest.NewContinuationToken(t, "token-123")
-	_, err := a.RunText(ctx, "test", agent.WithContinuationToken(token)).Collect()
+	a := agent.New(agent.ProviderConfig{
+		CreateSession: func(context.Context, *agent.Session, ...agent.Option) error {
+			t.Fatal("created a session for invalid resume arguments")
+			return nil
+		},
+		Run: runner.Run,
+	}, agent.Config{RunOptions: []agent.Option{agent.WithContinuationToken(token)}})
+	_, err := a.RunText(t.Context(), "test").Collect()
 	if err == nil {
 		t.Fatal("expected error when continuation token and messages are both provided")
 	}
 	if err.Error() != "messages are not allowed when continuing a background response using a continuation token" {
 		t.Fatalf("unexpected error: %v", err)
-	}
-	if runCalled {
-		t.Fatal("expected run function not to be called when validation fails")
 	}
 }
 
@@ -2661,7 +2679,8 @@ func TestAgent_Run_RejectsRawContinuationToken(t *testing.T) {
 	}
 	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{ID: "test-agent", Name: "test-agent"})
 
-	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken("raw-token")).Collect()
+	session := &agent.Session{}
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken("raw-token")).Collect()
 	if err == nil {
 		t.Fatal("expected error for raw continuation token")
 	}
@@ -2670,6 +2689,9 @@ func TestAgent_Run_RejectsRawContinuationToken(t *testing.T) {
 	}
 	if runCalled {
 		t.Fatal("expected run function not to be called")
+	}
+	if *session != (agent.Session{}) {
+		t.Fatal("invalid continuation initialized the supplied session")
 	}
 }
 
@@ -3463,13 +3485,15 @@ func TestAgent_Run_ContextProviders_SkipWithContinuationToken(t *testing.T) {
 		}
 	}
 
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{
 		ID: "test-agent", Name: "test-agent",
 		ContextProviders: []agent.ContextProvider{historyProvider},
 	})
 
-	token := agenttest.NewContinuationToken(t, "ct-1")
-	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken(token)).Collect()
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, nil, &agent.ResponseUpdate{ContinuationToken: "ct-1"})
+	provideCalled = false
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -3498,8 +3522,14 @@ func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *te
 		if len(messages) != 0 {
 			t.Fatalf("resume messages = %v, want none", messageStrings(messages))
 		}
-		if token, _ := agent.GetOption(options, agent.WithContinuationToken); token != "inner-1" {
-			t.Fatalf("resume continuation token = %q, want inner-1", token)
+		token, _ := agent.GetOption(options, agent.WithContinuationToken)
+		if runCalls == 3 && token == "inner-4" {
+			return func(yield func(*agent.ResponseUpdate, error) bool) {
+				yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.NewText(".").Contents}, nil)
+			}
+		}
+		if runCalls != 2 || token != "inner-1" {
+			t.Fatal("provider did not receive the cursor for the requested checkpoint")
 		}
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			if !yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: " upon"}}, ContinuationToken: "inner-2"}, nil) {
@@ -3519,43 +3549,47 @@ func TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates(t *te
 		if err != nil {
 			t.Fatalf("unexpected initial error: %v", err)
 		}
+		if got := update.String(); got != "Once" {
+			t.Fatalf("first delta = %q, want Once", got)
+		}
 		firstToken = update.ContinuationToken
 		break
 	}
-	first := agenttest.DecodeContinuationToken(t, firstToken)
-	if first.Type != agenttest.ContinuationTokenType || first.InnerToken != "inner-1" {
-		t.Fatalf("first token = %#v, want wrapped inner-1", first)
-	}
-	if got := messageStrings(first.InputMessages); !slices.Equal(got, []string{"Tell me a story"}) {
-		t.Fatalf("first token input messages = %v, want [Tell me a story]", got)
-	}
-	if len(first.ResponseUpdates) != 1 || first.ResponseUpdates[0].String() != "Once" {
-		t.Fatalf("first token updates = %v, want [Once]", updateStrings(first.ResponseUpdates))
+	if firstToken == "" {
+		t.Fatal("expected a continuation on the first update")
 	}
 
-	var tokens []agenttest.ContinuationToken
+	var lastToken string
+	var deltas []string
 	for update, err := range a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(firstToken), agent.Stream(true)) {
 		if err != nil {
 			t.Fatalf("unexpected resume error: %v", err)
 		}
-		token := agenttest.DecodeContinuationToken(t, update.ContinuationToken)
-		if token.Type != agenttest.ContinuationTokenType {
-			t.Fatalf("resume token type = %q, want %q", token.Type, agenttest.ContinuationTokenType)
+		if update.ContinuationToken == "" {
+			t.Fatal("expected a continuation on the resumed update")
 		}
-		tokens = append(tokens, token)
+		deltas = append(deltas, update.String())
+		if len(deltas) == 3 {
+			lastToken = update.ContinuationToken
+			break
+		}
 	}
-	if len(tokens) != 3 {
-		t.Fatalf("resume token count = %d, want 3", len(tokens))
+	if want := []string{" upon", " a", " time"}; !slices.Equal(deltas, want) {
+		t.Fatalf("first resume delivered %q, want %q", deltas, want)
 	}
-	last := tokens[len(tokens)-1]
-	if last.InnerToken != "inner-4" {
-		t.Fatalf("last inner token = %q, want inner-4", last.InnerToken)
+	response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(lastToken), agent.Stream(true)).Collect()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := messageStrings(last.InputMessages); !slices.Equal(got, []string{"Tell me a story"}) {
-		t.Fatalf("last token input messages = %v, want [Tell me a story]", got)
+	if got := response.String(); got != "." {
+		t.Fatalf("second resume delivered %q, want only the new delta %q", got, ".")
 	}
-	if got := updateStrings(last.ResponseUpdates); !slices.Equal(got, []string{"Once", " upon", " a", " time"}) {
-		t.Fatalf("last token updates = %v, want [Once  upon  a  time]", got)
+	history, err := session.InMemoryHistory("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := messageStrings(history), []string{"Tell me a story", "Once upon a time."}; !slices.Equal(got, want) {
+		t.Fatalf("history after two resumptions = %q, want %q", got, want)
 	}
 }
 
@@ -3600,21 +3634,18 @@ func TestAgent_Run_ContinuationToken_PersistsSavedResponseUpdates(t *testing.T) 
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: " time"}}}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{
 		ID:               "test-agent",
 		Name:             "test-agent",
 		HistoryProvider:  historyProvider,
 		ContextProviders: []agent.ContextProvider{contextProvider},
 	})
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type:       agenttest.ContinuationTokenType,
-		InnerToken: "inner",
-		ResponseUpdates: []*agent.ResponseUpdate{
-			{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: "once"}}},
-		},
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, nil, &agent.ResponseUpdate{
+		Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "once"}}, ContinuationToken: "inner",
 	})
 
-	_, err := a.Run(t.Context(), nil, agent.WithSession(agenttest.CreateSession()), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -3661,19 +3692,16 @@ func TestAgent_Run_ContinuationToken_PersistsSavedInputMessages(t *testing.T) {
 		}
 		return func(yield func(*agent.ResponseUpdate, error) bool) {}
 	}
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{
 		ID:               "test-agent",
 		Name:             "test-agent",
 		HistoryProvider:  historyProvider,
 		ContextProviders: []agent.ContextProvider{contextProvider},
 	})
-	token := agenttest.EncodeContinuationToken(t, agenttest.ContinuationToken{
-		Type:          agenttest.ContinuationTokenType,
-		InnerToken:    "inner",
-		InputMessages: []*message.Message{message.NewText("Tell me a story")},
-	})
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, []*message.Message{message.NewText("Tell me a story")}, &agent.ResponseUpdate{ContinuationToken: "inner"})
 
-	_, err := a.Run(t.Context(), nil, agent.WithSession(agenttest.CreateSession()), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -3682,6 +3710,56 @@ func TestAgent_Run_ContinuationToken_PersistsSavedInputMessages(t *testing.T) {
 	}
 	if got := messageStrings(contextRequestMessages); !slices.Equal(got, []string{"Tell me a story"}) {
 		t.Fatalf("context request messages = %v, want [Tell me a story]", got)
+	}
+}
+
+func TestAgent_FirstContinuationAfterToolRound(t *testing.T) {
+	lookup := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) { return "Monday", nil })
+	for _, mode := range []string{"uninterrupted", "resumed"} {
+		t.Run(mode, func(t *testing.T) {
+			turns := agenttest.NewResponseBuilder().AddFunctionCall("call", "lookup", "{}").NewTurn().
+				AddText("Mon").Add(&agent.ResponseUpdate{Contents: message.NewText("day").Contents, ContinuationToken: "cursor"})
+			if mode == "resumed" {
+				turns.NewTurn()
+			}
+			runner := agenttest.Runner{Responses: turns.AddText("!").Build()}
+			a := agent.New(agent.ProviderConfig{Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})}},
+				agent.Config{Tools: []tool.Tool{lookup}})
+			s := new(agent.Session)
+			opts := []agent.Option{agent.WithSession(s), agent.Stream(true)}
+			if mode == "uninterrupted" {
+				opts = append(opts, agent.AllowBackgroundResponses(true))
+			}
+			var ref string
+			for update, err := range a.RunText(t.Context(), "Which day?", opts...) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "resumed" && update.ContinuationToken != "" {
+					ref = update.ContinuationToken
+					break
+				}
+			}
+			if mode == "resumed" {
+				if ref == "" {
+					t.Fatal("stream ended without a checkpoint after the tool round")
+				}
+				last, err := a.Run(t.Context(), nil, agent.WithSession(s), agent.Stream(true), agent.WithContinuationToken(ref)).Collect()
+				if err != nil || last.String() != "!" {
+					t.Fatalf("resumed output = %q, err = %v; want only !", last, err)
+				}
+			}
+			history, err := s.InMemoryHistory("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			executionPortHistoryTypes(t, history,
+				[]message.Role{message.RoleUser, message.RoleAssistant, message.RoleTool, message.RoleAssistant},
+				[]reflect.Type{nil, reflect.TypeFor[*message.FunctionCallContent](), reflect.TypeFor[*message.FunctionResultContent](), nil})
+			if history[0].String() != "Which day?" || history[3].String() != "Monday!" {
+				t.Fatalf("stored turn = %v", history)
+			}
+		})
 	}
 }
 
@@ -4265,9 +4343,16 @@ func TestAgent_Run_BufferingPreservesMessageProperties(t *testing.T) {
 					}
 					wantResponseProperties := map[string]any{"response-only": "response-value", "shared": "response"}
 					var calls int
-					provider := agent.ProviderConfig{Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+					provider := agent.ProviderConfig{Run: func(_ context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 						return func(yield func(*agent.ResponseUpdate, error) bool) {
 							calls++
+							if calls == 2 {
+								if cursor, _ := agent.GetOption(opts, agent.WithContinuationToken); cursor != "inner-token" {
+									t.Error("buffering lost the provider cursor")
+								}
+								yield(&agent.ResponseUpdate{ConversationID: new("conversation-1")}, nil)
+								return
+							}
 							for i, props := range properties {
 								update := &agent.ResponseUpdate{
 									ResponseID: "response-1", ConversationID: new("conversation-1"),
@@ -4300,7 +4385,8 @@ func TestAgent_Run_BufferingPreservesMessageProperties(t *testing.T) {
 						config.MessageInjector = &agent.MessageInjector{}
 					}
 					a := agent.New(provider, config)
-					response, err := a.RunText(t.Context(), "start", agent.WithSession(&agent.Session{}), agent.Stream(stream), agent.AllowBackgroundResponses(true)).Collect()
+					session := &agent.Session{}
+					response, err := a.RunText(t.Context(), "start", agent.WithSession(session), agent.Stream(stream), agent.AllowBackgroundResponses(true)).Collect()
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -4321,8 +4407,8 @@ func TestAgent_Run_BufferingPreservesMessageProperties(t *testing.T) {
 					if response.ID != "response-1" || response.ConversationID == nil || *response.ConversationID != "conversation-1" || response.FinishReason != "stop" {
 						t.Errorf("buffering lost response metadata: %+v", response)
 					}
-					if token := agenttest.DecodeContinuationToken(t, response.ContinuationToken); token.InnerToken != "inner-token" {
-						t.Errorf("continuation token lost its provider value: %q", token.InnerToken)
+					if _, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.Stream(stream), agent.WithContinuationToken(response.ContinuationToken)).Collect(); err != nil || calls != 2 {
+						t.Fatalf("resume of buffered response: calls=%d, error=%v", calls, err)
 					}
 				})
 			}
@@ -4562,10 +4648,12 @@ func TestAgent_Run_HistoryProvider_SkipsWithContinuationToken(t *testing.T) {
 			yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: []message.Content{&message.TextContent{Text: "ok"}}}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: runFn}, agent.Config{ID: "test-agent", Name: "test-agent", HistoryProvider: historyProvider})
+	a := agent.New(agent.ProviderConfig{Run: pausableRun(runFn)}, agent.Config{ID: "test-agent", Name: "test-agent", HistoryProvider: historyProvider})
 
-	token := agenttest.NewContinuationToken(t, "ct-1")
-	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken(token)).Collect()
+	session := &agent.Session{}
+	token := pauseRun(t, a, session, nil, &agent.ResponseUpdate{ContinuationToken: "ct-1"})
+	provideCalled = false
+	_, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token)).Collect()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

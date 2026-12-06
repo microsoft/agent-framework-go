@@ -8,8 +8,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"iter"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -588,6 +590,12 @@ func assertSharedMessageID(t *testing.T, events []sseEvent) string {
 	return messageID
 }
 
+func newJSONRequest(body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
 func TestHandler_MethodNotAllowed(t *testing.T) {
 	a := newTestAgent(func(_ context.Context, _ []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {}
@@ -600,6 +608,129 @@ func TestHandler_MethodNotAllowed(t *testing.T) {
 
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func TestHandler_RequestValidation(t *testing.T) {
+	jsonType := []string{"application/json"}
+	for _, tt := range []struct {
+		name, localIP, host string
+		contentTypes        []string
+		wantStatus          int
+	}{
+		{"missing type", "127.0.0.1", "localhost", nil, http.StatusUnsupportedMediaType},
+		{"plain text", "127.0.0.1", "localhost", []string{"text/plain"}, http.StatusUnsupportedMediaType},
+		{"form", "127.0.0.1", "localhost", []string{"application/x-www-form-urlencoded"}, http.StatusUnsupportedMediaType},
+		{"multipart", "127.0.0.1", "localhost", []string{"multipart/form-data; boundary=example"}, http.StatusUnsupportedMediaType},
+		{"malformed parameter", "127.0.0.1", "localhost", []string{"application/json; charset="}, http.StatusUnsupportedMediaType},
+		{"first type is JSON", "127.0.0.1", "localhost", []string{"application/json", "text/plain"}, http.StatusOK},
+		{"first type is not JSON", "127.0.0.1", "localhost", []string{"text/plain", "application/json"}, http.StatusUnsupportedMediaType},
+		{"non-loopback host", "127.0.0.1", "attacker.example", jsonType, http.StatusForbidden},
+		{"non-loopback IP", "127.0.0.42", "192.0.2.1:8888", jsonType, http.StatusForbidden},
+		{"localhost prefix", "::1", "localhost.example:8888", jsonType, http.StatusForbidden},
+		{"localhost with named port", "127.0.0.1", "localhost:http", jsonType, http.StatusOK},
+		{"localhost", "127.0.0.1", "localhost", jsonType, http.StatusOK},
+		{"localhost with port", "127.0.0.1", "LOCALHOST:8888", []string{"application/json; charset=utf-8"}, http.StatusOK},
+		{"IPv4 loopback", "127.0.0.1", "127.123.45.67:8888", jsonType, http.StatusOK},
+		{"bare IPv6 loopback", "::1", "::1", jsonType, http.StatusOK},
+		{"bracketed IPv6 loopback", "::1", "[::1]", jsonType, http.StatusOK},
+		{"IPv6 loopback with port", "::1", "[::1]:8888", jsonType, http.StatusOK},
+		{"non-loopback connection", "192.0.2.1", "agent.example", jsonType, http.StatusOK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var ran bool
+			a := newTestAgent(func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				ran = true
+				return func(func(*agent.ResponseUpdate, error) bool) {}
+			})
+			h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
+			local := &net.TCPAddr{IP: net.ParseIP(tt.localIP), Port: 8888}
+			ctx := context.WithValue(t.Context(), http.LocalAddrContextKey, local)
+			body := strings.NewReader(`{"messages":[{"id":"u1","role":"user","content":"ping"}]}`)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", body)
+			req.Host = tt.host
+			req.Header.Set("Origin", "https://ui.example")
+			for _, value := range tt.contentTypes {
+				req.Header.Add("Content-Type", value)
+			}
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+
+			if rr.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d", rr.Code, tt.wantStatus)
+			}
+			if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("unexpected Access-Control-Allow-Origin: %q", got)
+			}
+			if wantRun := tt.wantStatus == http.StatusOK; ran != wantRun {
+				t.Errorf("agent invoked = %t, want %t", ran, wantRun)
+			}
+			if tt.wantStatus == http.StatusOK {
+				assertEventTypes(t, decodeSSEEvents(t, rr.Body.String()), []string{"RUN_STARTED", "RUN_FINISHED"})
+			} else if int64(body.Len()) != body.Size() {
+				t.Error("rejected request body was read")
+			}
+		})
+	}
+}
+
+func TestHandler_LoopbackProxyPreservingHost(t *testing.T) {
+	const uiOrigin = "https://ui.example"
+	protection := http.NewCrossOriginProtection()
+	if err := protection.AddTrustedOrigin(uiOrigin); err != nil {
+		t.Fatal(err)
+	}
+	proxy := aguiprovider.HandlerConfig{DisableLocalhostProtection: true}
+	for _, tt := range []struct {
+		name        string
+		config      aguiprovider.HandlerConfig
+		origin      string
+		contentType string
+		wantStatus  int
+	}{
+		{"default rejects public Host", aguiprovider.HandlerConfig{}, uiOrigin, "application/json", http.StatusForbidden},
+		{"explicit opt-out permits public Host", proxy, uiOrigin, "application/json; charset=utf-8", http.StatusOK},
+		{"opt-out still requires JSON", proxy, uiOrigin, "text/plain", http.StatusUnsupportedMediaType},
+		{"opt-out still respects origin middleware", proxy, "https://other.example", "application/json", http.StatusForbidden},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var called atomic.Bool
+			tl := functool.MustNew(functool.Config{Name: "ping"}, func(context.Context, struct{}) (string, error) {
+				called.Store(true)
+				return "pong", nil
+			})
+			h := aguiprovider.NewJSONHTTPHandler(newToolCallingPortAgent(tl), tt.config)
+			server := httptest.NewServer(protection.Handler(h))
+			defer server.Close()
+
+			body := strings.NewReader(`{"messages":[{"id":"u1","role":"user","content":"ping"}]}`)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "agent.example"
+			req.Header.Set("Origin", tt.origin)
+			req.Header.Set("Content-Type", tt.contentType)
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tt.wantStatus {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if want := tt.wantStatus == http.StatusOK; called.Load() != want {
+				t.Errorf("server tool called = %t, want %t", called.Load(), want)
+			}
+			if tt.wantStatus == http.StatusOK {
+				events := eventsWithPrefixes(decodeSSEEvents(t, string(data)), "RUN_")
+				assertEventTypes(t, events, []string{"RUN_STARTED", "RUN_FINISHED"})
+			}
+		})
 	}
 }
 
@@ -642,7 +773,7 @@ func TestHandler_StreamsSSEText(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -674,7 +805,7 @@ func TestHandler_MixedToolInvocations_OnlyClientToolEmitted(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}],"tools":[{"name":"client_tool","description":"client","parameters":{"type":"object"}}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -703,7 +834,7 @@ func TestHandler_ToolCallCarriesParentMessageID(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -730,7 +861,7 @@ func TestHandler_StateSnapshotEmitsStateEvent(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -758,7 +889,7 @@ func TestHandler_MCPToolCallAndResultEmitEvents(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -788,7 +919,7 @@ func TestHandler_UsageContentEmitsCustomEvent(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -822,7 +953,7 @@ func TestHandler_MixedToolInvocations_SuppressesServerToolResults(t *testing.T) 
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}],"tools":[{"name":"client_tool","description":"client","parameters":{"type":"object"}}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -864,7 +995,7 @@ func TestHandler_ReasoningContent_EmitsReasoningEvents(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -929,7 +1060,7 @@ func TestHandler_MixedReasoningAndText_UsesDistinctOrderedLifecycles(t *testing.
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -975,7 +1106,7 @@ func TestHandler_ReasoningDeltasWithoutMessageID_ShareLifecycle(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1016,7 +1147,7 @@ func TestHandler_ReasoningIgnoresNonEmittingContent(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1049,7 +1180,7 @@ func TestHandler_TextDeltasWithoutMessageID_ShareLifecycle(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1082,7 +1213,7 @@ func TestHandler_ReasoningContent_WithEncryptedValue(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1111,7 +1242,7 @@ func TestHandler_UnknownDataContent_UsesCurrentMessageLifecycle(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1150,7 +1281,7 @@ func TestHandler_ToolResult_HasDistinctMessageID(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"what is the weather?"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1213,7 +1344,7 @@ func TestHandler_ParallelToolResults_HaveUniqueMessageIDs(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"t1","runId":"r1","messages":[]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1275,7 +1406,7 @@ func TestHandler_ConsecutiveAssistantToolCallMessages_Coalesced(t *testing.T) {
 			{"id":"r2","role":"tool","content":"res2","toolCallId":"c2"}
 		]
 	}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1327,7 +1458,7 @@ func TestHandler_MidStreamError_EmitsRunErrorEvent(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-err-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1395,7 +1526,7 @@ func TestHandler_MidStreamError_TerminalWriteFailureSurfaced(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{Logger: logger})
 
 	body := `{"threadId":"thread-1","runId":"run-err-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := &failOnMatchResponseWriter{
 		ResponseRecorder: httptest.NewRecorder(),
 		sentinel:         "RUN_ERROR",
@@ -1463,7 +1594,7 @@ func TestHandler_URIContentEmittedAsText(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1493,7 +1624,7 @@ func TestHandler_TextThenToolCall_ClosesTextBeforeToolLifecycle(t *testing.T) {
 	h := aguiprovider.NewJSONHTTPHandler(a, aguiprovider.HandlerConfig{})
 
 	body := `{"threadId":"thread-1","runId":"run-1","messages":[{"id":"u1","role":"user","content":"ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req := newJSONRequest(body)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 

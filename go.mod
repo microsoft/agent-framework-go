@@ -14,10 +14,10 @@ require (
 	github.com/gofrs/flock v0.13.2
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/neo4j/neo4j-go-driver/v5 v5.28.6
-	github.com/openai/openai-go/v3 v3.108.0
-	github.com/qdrant/go-client v1.20.2
+	github.com/openai/openai-go/v3 v3.109.0
+	github.com/qdrant/go-client v1.20.3
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
