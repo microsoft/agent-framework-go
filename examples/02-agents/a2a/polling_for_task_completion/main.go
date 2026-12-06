@@ -58,7 +58,7 @@ func main() {
 	}
 
 	for resp.ContinuationToken != "" {
-		demo.Assistantf("Task %s is still running. Polling again in 2 seconds...", resp.ContinuationToken)
+		demo.Assistantf("Task %s is still running. Polling again in 2 seconds...", resp.ID)
 		time.Sleep(2 * time.Second)
 
 		resp, err = remoteAgent.Run(

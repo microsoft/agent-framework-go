@@ -8,7 +8,11 @@ import (
 	"errors"
 	"iter"
 	"log/slog"
+	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 
 	aguiEvents "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
 	aguiTypes "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
@@ -21,11 +25,25 @@ import (
 type HandlerConfig struct {
 	// Logger receives handler diagnostics. When nil, logs are discarded.
 	Logger *slog.Logger
+
+	// DisableLocalhostProtection disables only the Host check on loopback
+	// connections. Leave it false unless a trusted reverse proxy must preserve
+	// the public Host. Before enabling it, restrict backend access to the proxy
+	// and configure the proxy to reject Hosts outside an explicit allowlist.
+	DisableLocalhostProtection bool
 }
 
-// NewJSONHTTPHandler returns an [http.Handler] that hosts hostedAgent behind the
-// AG-UI protocol: it accepts POSTed AG-UI run input and streams the agent's
-// response back as AG-UI Server-Sent Events. It panics if hostedAgent is nil.
+// NewJSONHTTPHandler accepts AG-UI POSTs with Content-Type application/json
+// (parameters allowed) and streams responses as Server-Sent Events.
+// It panics if hostedAgent is nil.
+//
+// On loopback connections, Host must be localhost or a loopback IP by default.
+// See [HandlerConfig.DisableLocalhostProtection] for reverse proxies.
+//
+// Loopback is not authentication. For external access, authenticate callers,
+// authorize agent and tool use, and allow only trusted hosts. The handler sets
+// no CORS headers. For cross-origin browser access, configure
+// [http.CrossOriginProtection] and CORS for the specific origins you trust.
 func NewJSONHTTPHandler(hostedAgent *agent.Agent, cfg HandlerConfig) http.Handler {
 	if hostedAgent == nil {
 		panic("agent is required")
@@ -37,8 +55,19 @@ func NewJSONHTTPHandler(hostedAgent *agent.Agent, cfg HandlerConfig) http.Handle
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		telemetry.MarkUsed(telemetry.FeatureHostingAGUI)
+		if !cfg.DisableLocalhostProtection {
+			local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+			if local != nil && isLoopbackHost(local.String()) && !isLoopbackHost(r.Host) {
+				http.Error(w, "loopback connection requires a loopback Host", http.StatusForbidden)
+				return
+			}
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if baseMediaType(r.Header.Get("Content-Type")) != "application/json" {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 			return
 		}
 
@@ -80,6 +109,26 @@ func NewJSONHTTPHandler(hostedAgent *agent.Agent, cfg HandlerConfig) http.Handle
 			cfg.Logger.ErrorContext(r.Context(), "agui stream failed", "error", err)
 		}
 	})
+}
+
+func isLoopbackHost(authority string) bool {
+	host, _, err := net.SplitHostPort(authority)
+	if err != nil {
+		host = strings.Trim(authority, "[]")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func baseMediaType(value string) string {
+	mediaType, _, err := mime.ParseMediaType(value)
+	if err != nil {
+		return ""
+	}
+	return mediaType
 }
 
 func decodeInput(r *http.Request) (*aguiTypes.RunAgentInput, error) {
