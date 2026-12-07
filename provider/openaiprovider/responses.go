@@ -97,9 +97,10 @@ func (o responsesIncludeReasoningEncryptedContentOpt) MAFValue() any {
 	return bool(o)
 }
 
-// ResponsesNewParams supplies parameters when creating an OpenAI response.
-// Retrieval uses the existing response's storage and conversation metadata,
-// not the parameters for a new response.
+// ResponsesNewParams returns an agent option that supplies custom parameters
+// for creating an OpenAI response. This option does not apply to requests
+// that poll or reconnect to an existing response.
+//
 // Raw instructions precede instructions supplied through [agent.WithInstructions].
 func ResponsesNewParams(params responses.ResponseNewParams) agent.Option {
 	return responsesNewParamsOpt(params)
@@ -414,22 +415,13 @@ func responsesBuildCompletionParams(config AgentConfig, messages []*message.Mess
 			}
 		case *hostedtool.CodeInterpreter:
 			var variant responses.ToolCodeInterpreterParam
-			hosted := make([]string, 0, len(tl.Inputs))
+			container := &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{}
 			for _, input := range tl.Inputs {
 				if hf, ok := input.(*message.HostedFileContent); ok {
-					hosted = append(hosted, hf.FileID)
+					container.FileIDs = append(container.FileIDs, hf.FileID)
 				}
 			}
-			if len(hosted) == 1 {
-				variant.Container.OfString = openai.String(hosted[0])
-			} else if len(hosted) > 1 {
-				variant.Container.OfCodeInterpreterToolAuto = &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{
-					FileIDs: hosted,
-				}
-			} else {
-				// Default to auto container when no files are specified
-				variant.Container.OfCodeInterpreterToolAuto = &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{}
-			}
+			variant.Container.OfCodeInterpreterToolAuto = container
 			params.Tools = append(params.Tools, responses.ToolUnionParam{
 				OfCodeInterpreter: &variant,
 			})

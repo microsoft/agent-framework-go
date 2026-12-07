@@ -175,8 +175,10 @@ func WithMiddleware(m Middleware) Option {
 // The agent does not replay earlier input or output. A provider may replay
 // output when a stream resumes.
 //
+// Avoid logging continuation tokens because they may contain sensitive data.
 // If your application accepts a token from a client, verify that the caller is
-// authorized to resume that specific operation.
+// authorized to resume that specific operation. Possession of a token does not
+// establish authorization.
 func WithContinuationToken(token string) Option {
 	return continuationTokenOpt(token)
 }
