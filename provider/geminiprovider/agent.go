@@ -74,11 +74,10 @@ func NewAgent(gclient *genai.Client, config AgentConfig) *agent.Agent {
 	if config.ToolAutoCall != nil {
 		autoCall = *config.ToolAutoCall
 	}
-	providerMiddlewares := []agent.Middleware{toolautocall.New(autoCall)}
 	return agent.New(agent.ProviderConfig{
 		Run:          modelcall.Wrap(c.run, func([]agent.Option) string { return config.Model }),
 		ProviderName: "gcp.gemini",
-		Middlewares:  providerMiddlewares,
+		RunLoop:      toolautocall.New(autoCall),
 		Format:       c.formatOf,
 		Unmarshal:    c.unmarshal,
 	}, config.Config)

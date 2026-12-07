@@ -46,8 +46,8 @@ var logger = demo.NewLogger(
 // filteringMiddleware returns an agent.Middleware that applies redact to the text
 // of every message before invoking the agent and to every response update after,
 // printing a marker on each side so the wrapping is visible.
-func filteringMiddleware(name string, redact func(string) string) agent.MiddlewareFunc {
-	return func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+func filteringMiddleware(name string, redact func(string) string) agent.Hooks {
+	return agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		fmt.Printf(">> %s middleware: filtered input messages\n", name)
 		filtered := redactMessages(messages, redact)
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
@@ -61,7 +61,7 @@ func filteringMiddleware(name string, redact func(string) string) agent.Middlewa
 			}
 			fmt.Printf(">> %s middleware: filtered output messages\n", name)
 		}
-	}
+	}}
 }
 
 func redactMessages(messages []*message.Message, redact func(string) string) []*message.Message {

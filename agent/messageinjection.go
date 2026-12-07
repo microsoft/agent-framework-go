@@ -7,7 +7,6 @@ import (
 	"errors"
 	"iter"
 	"slices"
-	"sync"
 
 	"github.com/microsoft/agent-framework-go/message"
 )
@@ -18,16 +17,10 @@ type pendingInjectedMessagesState struct {
 	Messages []*message.Message
 }
 
-// MessageInjector queues messages for injection between provider calls.
-// Its zero value is ready to use.
-// To retain delivered messages across foreground calls to a stateless provider,
-// enable [Config.RequirePerServiceCallHistoryPersistence] and use a [HistoryProvider]
-// that preserves their content, including images and other non-text parts.
-type MessageInjector struct {
-	mu sync.Mutex
-}
-
-func (m *MessageInjector) run(next RunFunc, ctx context.Context, messages []*message.Message, options ...Option) iter.Seq2[*ResponseUpdate, error] {
+func injectMessages(next RunFunc, ctx context.Context, messages []*message.Message, options ...Option) iter.Seq2[*ResponseUpdate, error] {
+	if token, _ := GetOption(options, WithContinuationToken); token != "" {
+		return next(ctx, messages, options...)
+	}
 	return func(yield func(*ResponseUpdate, error) bool) {
 		session, _ := GetOption(options, WithSession)
 		if session == nil {
@@ -35,10 +28,14 @@ func (m *MessageInjector) run(next RunFunc, ctx context.Context, messages []*mes
 			return
 		}
 
-		currentMessages, err := m.drainInto(session, messages)
+		injected, err := session.drainPendingMessages()
 		if err != nil {
 			yield(nil, err)
 			return
+		}
+		currentMessages := messages
+		if len(injected) != 0 {
+			currentMessages = slices.Concat(messages, injected)
 		}
 
 		stream, _ := GetOption(options, Stream)
@@ -47,7 +44,7 @@ func (m *MessageInjector) run(next RunFunc, ctx context.Context, messages []*mes
 		var hasPriorUsage bool
 		var resetOutput bool
 		for {
-			hasActionableFunctionCall := false
+			var needsToolFollowUp bool
 			var conversationID *string
 			var response Response
 			for update, runErr := range next(ctx, currentMessages, options...) {
@@ -55,8 +52,8 @@ func (m *MessageInjector) run(next RunFunc, ctx context.Context, messages []*mes
 					if update.ConversationID != nil {
 						conversationID = update.ConversationID
 					}
-					if containsActionableFunctionCall(update.Contents) {
-						hasActionableFunctionCall = true
+					if requiresToolFollowUp(update.Contents) {
+						needsToolFollowUp = true
 					}
 				}
 				if stream {
@@ -84,14 +81,14 @@ func (m *MessageInjector) run(next RunFunc, ctx context.Context, messages []*mes
 			}
 
 			var injected []*message.Message
-			if !hasActionableFunctionCall {
-				injected, err = m.drain(session)
+			if !needsToolFollowUp {
+				injected, err = session.drainPendingMessages()
 				if err != nil {
 					yield(nil, err)
 					return
 				}
 			}
-			if hasActionableFunctionCall || len(injected) == 0 {
+			if len(injected) == 0 {
 				if !stream {
 					// Non-streaming injection returns the final service response,
 					// with usage from earlier calls but without their messages or IDs.
@@ -134,84 +131,85 @@ func (m *MessageInjector) run(next RunFunc, ctx context.Context, messages []*mes
 	}
 }
 
-// EnqueueMessages queues messages for the next provider call associated with session.
-func (m *MessageInjector) EnqueueMessages(session *Session, messages ...*message.Message) error {
-	if m == nil {
-		return errors.New("agent: message injector is nil")
-	}
-	if session == nil {
+// EnqueueMessages queues non-nil messages in order for the next provider call
+// that accepts new input and has [Config.EnableMessageInjection] enabled.
+// Messages may be queued before or during a run. Polling or resuming a response
+// leaves them queued. Treat queued messages as read-only.
+func (s *Session) EnqueueMessages(messages ...*message.Message) error {
+	if s == nil {
 		return errors.New("agent: message injection requires a session")
 	}
+	state := s.initState()
 	if len(messages) == 0 {
 		return nil
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	state, err := pendingInjectedMessages(session)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	pending, err := state.pendingMessagesLocked()
 	if err != nil {
 		return err
 	}
 	for _, msg := range messages {
 		if msg != nil {
-			state.Messages = append(state.Messages, msg)
+			pending = append(pending, msg)
 		}
 	}
-	session.Set(pendingInjectedMessagesStateKey, state)
+	state.setLocked(pendingInjectedMessagesStateKey, newStateValue(pendingInjectedMessagesState{Messages: pending}))
 	return nil
 }
 
-// PendingMessages returns a point-in-time snapshot of messages queued for session.
-func (m *MessageInjector) PendingMessages(session *Session) ([]*message.Message, error) {
-	if m == nil {
-		return nil, errors.New("agent: message injector is nil")
-	}
-	if session == nil {
+// PendingMessages returns a snapshot of the queue without draining it.
+// The returned slice is independent; the messages themselves are read-only.
+func (s *Session) PendingMessages() ([]*message.Message, error) {
+	if s == nil {
 		return nil, errors.New("agent: message injection requires a session")
 	}
+	if s.state == nil {
+		return nil, nil
+	}
+	s.state.mu.RLock()
+	defer s.state.mu.RUnlock()
+	pending, err := s.state.pendingMessagesLocked()
+	return slices.Clone(pending), err
+}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	state, err := pendingInjectedMessages(session)
+func (s *Session) drainPendingMessages() ([]*message.Message, error) {
+	if s.state == nil {
+		return nil, nil
+	}
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	pending, err := s.state.pendingMessagesLocked()
 	if err != nil {
 		return nil, err
 	}
-	return slices.Clone(state.Messages), nil
+	delete(s.state.values, pendingInjectedMessagesStateKey)
+	return pending, nil
 }
 
-func (m *MessageInjector) drainInto(session *Session, messages []*message.Message) ([]*message.Message, error) {
-	injected, err := m.drain(session)
-	if err != nil || len(injected) == 0 {
-		return messages, err
+func (s *sessionState) pendingMessagesLocked() ([]*message.Message, error) {
+	value := s.values[pendingInjectedMessagesStateKey]
+	if value == nil {
+		return nil, nil
 	}
-	return slices.Concat(messages, injected), nil
-}
-
-func (m *MessageInjector) drain(session *Session) ([]*message.Message, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	state, err := pendingInjectedMessages(session)
-	if err != nil {
-		return nil, err
-	}
-	messages := state.Messages
-	state.Messages = nil
-	session.Set(pendingInjectedMessagesStateKey, state)
-	return messages, nil
-}
-
-func pendingInjectedMessages(session *Session) (pendingInjectedMessagesState, error) {
 	var state pendingInjectedMessagesState
-	_, err := session.Get(pendingInjectedMessagesStateKey, &state)
-	return state, err
+	if ok, err := value.readInto(&state); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, errors.New("agent: invalid pending message state")
+	}
+	return state.Messages, nil
 }
 
-func containsActionableFunctionCall(contents message.Contents) bool {
+func requiresToolFollowUp(contents message.Contents) bool {
 	return slices.ContainsFunc(contents, func(content message.Content) bool {
-		call, ok := content.(*message.FunctionCallContent)
-		return ok && call != nil && !call.InformationalOnly
+		switch c := content.(type) {
+		case *message.FunctionCallContent:
+			return c != nil && !c.InformationalOnly
+		case *message.ToolApprovalRequestContent:
+			return c != nil
+		}
+		return false
 	})
 }

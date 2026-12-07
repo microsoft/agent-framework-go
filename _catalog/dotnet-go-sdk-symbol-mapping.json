@@ -5059,8 +5059,8 @@
       },
       "Microsoft.Agents.AI.UnitTests.ChatClientAgentContinuationTokenTests": {
         "FromToken_WithChatClientAgentContinuationToken_ReturnsSameInstance": null,
-        "Serialization_Roundtrip": "agent.TestContinuationToken_JSONRoundtrip",
-        "ToBytes_Roundtrip": "agent.TestContinuationToken_EncodedRoundtrip"
+        "Serialization_Roundtrip": null,
+        "ToBytes_Roundtrip": null
       },
       "Microsoft.Agents.AI.UnitTests.ChatClientAgentOptionsTests": {
         "Clone_CreatesDeepCopyWithSameValues": null,
@@ -5183,14 +5183,14 @@
         "RunStreamingAsync_PropagatesBackgroundResponsesPropertiesToChatClientAsync": null,
         "RunStreamingAsync_WhenContinuationTokenProvided_SkipsSessionMessagePopulationAsync": "agent.TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenContinuationTokenProvided_SkipsSessionMessagePopulationAsync",
         "RunStreamingAsync_WhenContinuationTokenReceived_WrapsContinuationTokenAsync": null,
-        "RunStreamingAsync_WhenInputMessagesPresentInContinuationToken_ResumesStreamingAsync": "agent.TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenInputMessagesPresentInContinuationToken_ResumesStreamingAsync",
+        "RunStreamingAsync_WhenInputMessagesPresentInContinuationToken_ResumesStreamingAsync": null,
         "RunStreamingAsync_WhenMessagesProvidedWithContinuationToken_ThrowsInvalidOperationExceptionAsync": "agent.TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenMessagesProvidedWithContinuationToken_ThrowsInvalidOperationExceptionAsync",
         "RunStreamingAsync_WhenNoSessionProvidedForBackgroundResponses_ThrowsInvalidOperationExceptionAsync": "agent.TestAgent_Run_RejectsNilSessionWhenAllowBackgroundResponsesEnabled",
         "RunStreamingAsync_WhenPropertiesSetInBothLocations_PrioritizesAgentRunOptionsOverChatOptionsAsync": null,
-        "RunStreamingAsync_WhenResponseUpdatesPresentInContinuationToken_ResumesStreamingAsync": "agent.TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenResponseUpdatesPresentInContinuationToken_ResumesStreamingAsync",
-        "RunStreamingAsync_WhenResumingStreaming_SavesInputMessagesAndUpdatesInContinuationTokenAsync": "agent.TestAgent_Run_StreamingContinuationToken_SavesInputMessagesAndUpdates",
-        "RunStreamingAsync_WhenResumingStreaming_UsesInputMessagesFromInitialRunForContextProviderAndChatHistoryProviderAsync": "agent.TestExecutionPort_BackgroundResponses_RunStreamingAsync_WhenResumingStreaming_UsesInputMessagesFromInitialRunForContextProviderAndChatHistoryProviderAsync",
-        "RunStreamingAsync_WhenResumingStreaming_UsesUpdatesFromInitialRunForContextProviderAndChatHistoryProviderAsync": "agent.TestAgent_Run_ContinuationToken_PersistsSavedResponseUpdates"
+        "RunStreamingAsync_WhenResponseUpdatesPresentInContinuationToken_ResumesStreamingAsync": null,
+        "RunStreamingAsync_WhenResumingStreaming_SavesInputMessagesAndUpdatesInContinuationTokenAsync": null,
+        "RunStreamingAsync_WhenResumingStreaming_UsesInputMessagesFromInitialRunForContextProviderAndChatHistoryProviderAsync": null,
+        "RunStreamingAsync_WhenResumingStreaming_UsesUpdatesFromInitialRunForContextProviderAndChatHistoryProviderAsync": null
       },
       "Microsoft.Agents.AI.UnitTests.ChatClientAgent_ChatHistoryManagementTests": {
         "RunAsync_ClearsChatHistoryProvider_WhenThrowDisabledAndClearEnabledAsync": null,
@@ -8375,7 +8375,7 @@
               "agent.AgentFromContext",
               "agent.GetOption",
               "agent.WithSession",
-              "agent.Middleware.Run"
+              "agent.RunHook"
             ],
             "status": "adapted",
             "note": "Go passes run data explicitly: AgentFromContext supplies identity, middleware arguments supply messages/options, and GetOption retrieves the session. There is no aggregate AsyncLocal object."
@@ -8603,9 +8603,9 @@
             "note": "Construction-time middleware covers pipeline composition, but Go does not invoke agent factories with a build-time IServiceProvider; dependencies must be supplied/captured by the caller."
           },
           "Use(Func<IEnumerable<ChatMessage>, AgentSession, AgentRunOptions, AIAgent, CancellationToken, Task<AgentResponse>>, Func<IEnumerable<ChatMessage>, AgentSession, AgentRunOptions, AIAgent, CancellationToken, IAsyncEnumerable<AgentResponseUpdate>>) -> AIAgentBuilder": {
-            "go": "agent.Config{Middlewares: []agent.Middleware{agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] { return func(yield func(*agent.ResponseUpdate, error) bool) { streaming, _ := agent.GetOption(options, agent.Stream); if streaming { next(ctx, messages, options...)(yield); return }; response, err := agent.ResponseStream(next(ctx, messages, options...)).Collect(); if err != nil { yield(nil, err); return }; for _, update := range response.ToUpdates() { if !yield(update, nil) { return } } } })}}",
+            "go": "agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] { return func(yield func(*agent.ResponseUpdate, error) bool) { streaming, _ := agent.GetOption(options, agent.Stream); if streaming { next(ctx, messages, options...)(yield); return }; response, err := agent.ResponseStream(next(ctx, messages, options...)).Collect(); if err != nil { yield(nil, err); return }; for _, update := range response.ToUpdates() { if !yield(update, nil) { return } } } }}}}",
             "go_symbols": [
-              "agent.MiddlewareFunc",
+              "agent.Hooks.Agent",
               "agent.GetOption",
               "agent.Stream",
               "agent.ResponseStream.Collect",
@@ -8616,13 +8616,13 @@
             "note": "One iterator-based middleware replaces the two delegates; inspect Stream for mode-specific behavior and compose Collect or ToUpdates for batch/stream adaptation."
           },
           "Use(Func<IEnumerable<ChatMessage>, AgentSession, AgentRunOptions, Func<IEnumerable<ChatMessage>, AgentSession, AgentRunOptions, CancellationToken, Task>, CancellationToken, Task>) -> AIAgentBuilder": {
-            "go": "agent.Config{Middlewares: []agent.Middleware{agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] { return func(yield func(*agent.ResponseUpdate, error) bool) { slog.DebugContext(ctx, \"Run started\"); defer slog.DebugContext(ctx, \"Run finished\"); next(ctx, messages, options...)(yield) } })}}",
+            "go": "agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] { return func(yield func(*agent.ResponseUpdate, error) bool) { slog.DebugContext(ctx, \"Run started\"); defer slog.DebugContext(ctx, \"Run finished\"); next(ctx, messages, options...)(yield) } }}}}",
             "go_symbols": [
-              "agent.MiddlewareFunc",
+              "agent.Hooks.Agent",
               "agent.Config.Middlewares"
             ],
             "status": "adapted",
-            "note": "Register one MiddlewareFunc for both execution modes; invoke and forward the next iterator between pre/post processing rather than awaiting a result-free continuation."
+            "note": "Register one agent hook for both execution modes; invoke and forward the next iterator between pre/post processing rather than awaiting a result-free continuation."
           },
           "UseAIContextProviders(MessageAIContextProvider[]) -> AIAgentBuilder": {
             "go": "agent.Config{ContextProviders: []agent.ContextProvider{provider}}",
@@ -10574,14 +10574,14 @@
           },
           "RequestMessages": {
             "go_symbols": [
-              "agent.Middleware.Run"
+              "agent.RunHook"
             ],
             "status": "adapted",
             "note": "Run middleware receives request messages directly rather than retrieving them from a run-context object."
           },
           "RunOptions": {
             "go_symbols": [
-              "agent.Middleware.Run",
+              "agent.RunHook",
               "agent.InvokingContext.Options"
             ],
             "status": "adapted",
@@ -12344,10 +12344,9 @@
           },
           "EnableMessageInjection": {
             "go_symbols": [
-              "agent.Config.MessageInjector"
+              "agent.Config.EnableMessageInjection"
             ],
-            "status": "adapted",
-            "note": "Supply a non-nil MessageInjector instead of a boolean opt-in; the same object provides queue operations."
+            "status": "mapped"
           },
           "Id": {
             "go_symbols": [
@@ -12375,12 +12374,12 @@
           },
           "UseProvidedChatClientAsIs": {
             "go_symbols": [
-              "agent.ProviderConfig.Middlewares",
+              "agent.ProviderConfig.RunLoop",
               "agent.Config.Middlewares",
               "agent/harness/toolautocall.New"
             ],
             "status": "partial",
-            "note": "Go callers explicitly compose agent/provider middleware, including automatic tool invocation; no single boolean suppresses the complete default chat-client decorator stack."
+            "note": "Go configures the provider's tool loop separately from agent and per-call middleware; no single boolean suppresses the complete default chat-client decorator stack."
           },
           "WarnOnChatHistoryProviderConflict": {
             "go_symbols": [
@@ -13329,7 +13328,7 @@
         "area": "agents",
         "assembly": "Microsoft.Agents.AI.Abstractions",
         "mapping": {
-          "go": "agent.Config{Middlewares: []agent.Middleware{agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] { return next(ctx, messages, options...) })}}",
+          "go": "agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] { return next(ctx, messages, options...) }}}}",
           "go_symbols": [
             "agent.Middleware",
             "agent.RunFunc",
@@ -14628,10 +14627,10 @@
         "area": "tools",
         "assembly": "Microsoft.Agents.AI",
         "mapping": {
-          "go": "agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}}",
+          "go": "agent.Config{Middlewares: []agent.Middleware{middleware}}",
           "go_symbols": [
-            "agent.Config.FunctionMiddlewares",
-            "agent.FunctionInvocationMiddleware",
+            "agent.Config.Middlewares",
+            "agent.Hooks.Function",
             "agent.FunctionInvocationContext"
           ],
           "status": "adapted",
@@ -14639,10 +14638,10 @@
         },
         "methods": {
           "Use(AIAgentBuilder, Func<AIAgent, FunctionInvocationContext, Func<FunctionInvocationContext, CancellationToken, ValueTask<object>>, CancellationToken, ValueTask<object>>) -> AIAgentBuilder": {
-            "go": "agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) { if a, ok := agent.AgentFromContext(ctx); ok { slog.DebugContext(ctx, \"Calling tool\", \"agent_id\", a.ID(), \"tool\", invocation.Function.Name()) }; return next(ctx, invocation) }}}",
+            "go": "agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) { if a, ok := agent.AgentFromContext(ctx); ok { slog.DebugContext(ctx, \"Calling tool\", \"agent_id\", a.ID(), \"tool\", invocation.Function.Name()) }; return next(ctx) }}}}",
             "go_symbols": [
-              "agent.Config.FunctionMiddlewares",
-              "agent.FunctionInvocationMiddleware",
+              "agent.Config.Middlewares",
+              "agent.Hooks.Function",
               "agent.FunctionInvocationContext",
               "agent.AgentFromContext"
             ],
@@ -15769,62 +15768,61 @@
         "area": "agents",
         "assembly": "Microsoft.Agents.AI",
         "mapping": {
-          "go": "queue := new(agent.MessageInjector); agent.New(provider, agent.Config{MessageInjector: queue})",
+          "go": "agent.New(provider, agent.Config{EnableMessageInjection: true})",
           "go_symbols": [
-            "agent.MessageInjector"
+            "agent.Config.EnableMessageInjection"
           ],
           "status": "adapted",
-          "note": "Go exposes the queue object; Config.MessageInjector installs the internal provider-call decorator."
+          "note": "The session owns the queue; the Go agent delivers messages between provider calls when injection is enabled."
         },
         "methods": {
           "EnqueueMessagesAsync(AgentSession, IEnumerable<ChatMessage>, CancellationToken) -> Task": {
-            "go": "queue.EnqueueMessages(session, messages...)",
+            "go": "session.EnqueueMessages(messages...)",
             "go_symbols": [
-              "agent.MessageInjector.EnqueueMessages"
+              "agent.Session.EnqueueMessages"
             ],
             "status": "mapped"
           },
           "GetPendingMessagesAsync(AgentSession, CancellationToken) -> Task<IReadOnlyList<ChatMessage>>": {
-            "go": "queue.PendingMessages(session)",
+            "go": "session.PendingMessages()",
             "go_symbols": [
-              "agent.MessageInjector.PendingMessages"
+              "agent.Session.PendingMessages"
             ],
             "status": "mapped"
           },
           "GetResponseAsync(IEnumerable<ChatMessage>, ChatOptions, CancellationToken) -> Task<ChatResponse>": {
-            "go": "a := agent.New(provider, agent.Config{MessageInjector: injector}); a.Run(ctx, messages, agent.WithSession(session), agent.Stream(false)).Collect()",
+            "go": "a := agent.New(provider, agent.Config{EnableMessageInjection: true}); a.Run(ctx, messages, agent.WithSession(session), agent.Stream(false)).Collect()",
             "go_symbols": [
-              "agent.Config.MessageInjector",
+              "agent.Config.EnableMessageInjection",
               "agent.Agent.Run",
               "agent.WithSession",
               "agent.Stream",
               "agent.ResponseStream.Collect"
             ],
             "status": "adapted",
-            "note": "Run through an agent configured with the injector rather than directly call a chat-client decorator; non-streaming injection returns the final provider response with accumulated usage."
+            "note": "Run the agent with injection enabled rather than calling a chat-client decorator. Non-streaming injection returns the final provider response with accumulated usage."
           },
           "GetStreamingResponseAsync(IEnumerable<ChatMessage>, ChatOptions, CancellationToken) -> IAsyncEnumerable<ChatResponseUpdate>": {
-            "go": "a := agent.New(provider, agent.Config{MessageInjector: injector}); a.Run(ctx, messages, agent.WithSession(session), agent.Stream(true))",
+            "go": "a := agent.New(provider, agent.Config{EnableMessageInjection: true}); a.Run(ctx, messages, agent.WithSession(session), agent.Stream(true))",
             "go_symbols": [
-              "agent.Config.MessageInjector",
+              "agent.Config.EnableMessageInjection",
               "agent.Agent.Run",
               "agent.WithSession",
               "agent.Stream"
             ],
             "status": "adapted",
-            "note": "Configured agent execution streams updates through the private injection middleware, including internally repeated provider calls, instead of exposing a separate chat-client streaming method."
+            "note": "The agent streams updates from every provider call, including calls triggered by queued messages, instead of exposing a separate chat-client streaming method."
           }
         },
         "constructors": {
           "MessageInjectingChatClient(IChatClient)": {
-            "go": "agent.New(provider, agent.Config{MessageInjector: new(agent.MessageInjector{})})",
+            "go": "agent.New(provider, agent.Config{EnableMessageInjection: true})",
             "go_symbols": [
               "agent.New",
-              "agent.Config.MessageInjector",
-              "agent.MessageInjector"
+              "agent.Config.EnableMessageInjection"
             ],
             "status": "adapted",
-            "note": "Supply a zero-ready MessageInjector in agent configuration; construction installs provider-boundary injection middleware rather than wrapping an IChatClient object."
+            "note": "Enable delivery on the agent instead of constructing a chat-client decorator."
           }
         }
       },
@@ -26464,20 +26462,20 @@
         "area": "unclassified",
         "assembly": "Microsoft.Agents.AI",
         "mapping": {
-          "go": "agent.ProviderConfig{Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(provider)}}",
+          "go": "agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(provider)}}}",
           "go_symbols": [
             "agent.ContextProviderMiddleware",
-            "agent.ProviderConfig.Middlewares"
+            "agent.Config.Middlewares"
           ],
           "status": "partial",
-          "note": "Go supports per-provider-call enrichment through ContextProviderMiddleware in ProviderConfig.Middlewares. Multiple nested adapters do not preserve the .NET provider array's completion order or shared final request context."
+          "note": "Go supports per-provider-call enrichment through ContextProviderMiddleware registered in the Provider hook. Multiple nested adapters do not preserve the .NET provider array's completion order or shared final request context."
         },
         "methods": {
           "UseAIContextProviders(ChatClientBuilder, AIContextProvider[]) -> ChatClientBuilder": {
-            "go": "agent.ProviderConfig{Middlewares: []agent.Middleware{agent.ContextProviderMiddleware(provider)}}",
+            "go": "agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Provider: agent.ContextProviderMiddleware(provider)}}}",
             "go_symbols": [
               "agent.ContextProviderMiddleware",
-              "agent.ProviderConfig.Middlewares"
+              "agent.Config.Middlewares"
             ],
             "status": "partial",
             "note": "Register the adapter in provider middleware for per-call Invoking/Invoked. Multiple adapters notify in reverse order using each adapter's own enriched input; .NET notifies in registration order using the final enriched messages."
@@ -26545,14 +26543,13 @@
             "experimental": "MAAI001"
           },
           "UseMessageInjection(ChatClientBuilder) -> ChatClientBuilder": {
-            "go": "agent.New(provider, agent.Config{MessageInjector: new(agent.MessageInjector)})",
+            "go": "agent.New(provider, agent.Config{EnableMessageInjection: true})",
             "go_symbols": [
               "agent.New",
-              "agent.Config.MessageInjector",
-              "agent.MessageInjector"
+              "agent.Config.EnableMessageInjection"
             ],
             "status": "adapted",
-            "note": "Configure a message injector on the Go agent instead of inserting a chat-client decorator; injection requires a session, and per-call history persistence retains messages between stateless provider calls."
+            "note": "Enable message injection on the Go agent instead of inserting a chat-client decorator. Per-call history persistence retains injected messages between stateless provider calls."
           },
           "UsePerServiceCallChatHistoryPersistence(ChatClientBuilder) -> ChatClientBuilder": {
             "go": "agent.New(provider, agent.Config{RequirePerServiceCallHistoryPersistence: true})",
