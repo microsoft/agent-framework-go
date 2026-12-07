@@ -442,7 +442,8 @@ func parseYamlScalarValue(yamlContent string, kv []int) string {
 
 // foldYamlPlainScalarContinuation appends any more-indented lines that follow
 // an unquoted inline value. In YAML such lines continue the plain scalar: line
-// breaks fold into single spaces and blank lines become newlines.
+// breaks fold into single spaces and blank lines become newlines. A
+// comment-only line is not scalar content; it ends the plain scalar.
 func foldYamlPlainScalarContinuation(value, yamlContent string, kv []int) string {
 	continuation, ok := collectIndentedBlockLines(yamlContent, kv)
 	if !ok {
@@ -451,7 +452,11 @@ func foldYamlPlainScalarContinuation(value, yamlContent string, kv []int) string
 	lines := make([]string, 0, len(continuation)+1)
 	lines = append(lines, value)
 	for _, line := range continuation {
-		lines = append(lines, strings.TrimSpace(line))
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") {
+			break
+		}
+		lines = append(lines, line)
 	}
 	return foldYamlLines(lines)
 }
