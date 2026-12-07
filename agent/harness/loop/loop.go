@@ -79,7 +79,9 @@ type Context struct {
 	// LastResponse is the response produced by the most recent iteration.
 	LastResponse *agent.Response
 
-	// Options are the options supplied to the agent run.
+	// Options are the options supplied to the most recent iteration's agent
+	// run. With FreshContextPerIteration, they carry the fresh session that
+	// iteration used rather than the caller's original session.
 	Options []agent.Option
 
 	// Iteration is the number of completed agent runs so far.
@@ -322,6 +324,8 @@ func run(cfg Config, next agent.RunFunc, ctx context.Context, messages []*messag
 					}
 				}
 				currentOpts = append(slices.Clone(opts), agent.WithSession(nextSession))
+				// Evaluators inspect the session the latest iteration ran on.
+				loopCtx.Options = slices.Clone(currentOpts)
 			}
 			if !returnLastResponseOnly && !cfg.ExcludeOnBehalfOfMessages {
 				pendingSurfaced = surfacedMessages

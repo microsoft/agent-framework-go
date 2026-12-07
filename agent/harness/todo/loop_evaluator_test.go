@@ -4,12 +4,14 @@ package todo_test
 
 import (
 	"context"
+	"iter"
 	"strings"
 	"testing"
 
 	"github.com/microsoft/agent-framework-go/agent"
 	"github.com/microsoft/agent-framework-go/agent/harness/loop"
 	"github.com/microsoft/agent-framework-go/agent/harness/todo"
+	"github.com/microsoft/agent-framework-go/message"
 )
 
 // fixedModeProvider reports one mode for every session.
@@ -158,5 +160,51 @@ func TestCompletionLoopEvaluatorWithoutSessionStops(t *testing.T) {
 	evaluator := todo.NewCompletionLoopEvaluator(provider, todo.CompletionLoopEvaluatorConfig{})
 	if evaluation := evaluate(t, evaluator, nil); evaluation.ShouldReinvoke {
 		t.Error("expected the loop to stop when the run has no session")
+	}
+}
+
+// With FreshContextPerIteration, each iteration after the first runs on a
+// fresh session restored from the initial snapshot. The evaluator must read
+// the todo list from the session the latest iteration used, so completing the
+// todos in the second session ends the loop.
+func TestCompletionLoopEvaluatorFreshContextReadsActiveSession(t *testing.T) {
+	provider := todo.New(nil)
+	opts := sessionOpts()
+	seedTodos(t, provider, opts, "ship it")
+	initialSession := mustSession(t, opts)
+
+	var sessions []*agent.Session
+	run := func(_ context.Context, _ []*message.Message, runOpts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		return func(yield func(*agent.ResponseUpdate, error) bool) {
+			session := mustSession(t, runOpts)
+			sessions = append(sessions, session)
+			if len(sessions) == 2 {
+				completeTodo(t, provider, []agent.Option{agent.WithSession(session)}, "1")
+			}
+			yield(&agent.ResponseUpdate{
+				Role:     message.RoleAssistant,
+				Contents: []message.Content{&message.TextContent{Text: "ack"}},
+			}, nil)
+		}
+	}
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
+		Middlewares: []agent.Middleware{loop.New(loop.Config{
+			FreshContextPerIteration: true,
+			MaxIterations:            new(5),
+			Evaluators:               []loop.Evaluator{todo.NewCompletionLoopEvaluator(provider, todo.CompletionLoopEvaluatorConfig{})},
+		})},
+	})
+
+	if _, err := a.RunText(context.Background(), "go", opts...).Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("agent runs = %d, want 2: the loop should stop once the second session has no remaining todos", len(sessions))
+	}
+	if sessions[1] == initialSession {
+		t.Fatal("expected the second iteration to run on a fresh session")
+	}
+	if remaining := provider.RemainingTodos(initialSession); len(remaining) != 1 {
+		t.Fatalf("initial session remaining todos = %d, want 1", len(remaining))
 	}
 }
