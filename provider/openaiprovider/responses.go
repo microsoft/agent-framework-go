@@ -98,9 +98,10 @@ func (o responsesIncludeReasoningEncryptedContentOpt) MAFValue() any {
 	return bool(o)
 }
 
-// ResponsesNewParams supplies parameters when creating an OpenAI response.
-// Retrieval uses the existing response's storage and conversation metadata,
-// not the parameters for a new response.
+// ResponsesNewParams returns an agent option that supplies custom parameters
+// for creating an OpenAI response. This option does not apply to requests
+// that poll or reconnect to an existing response.
+//
 // Raw instructions precede instructions supplied through [agent.WithInstructions].
 func ResponsesNewParams(params responses.ResponseNewParams) agent.Option {
 	return responsesNewParamsOpt(params)
