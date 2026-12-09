@@ -95,14 +95,14 @@ The `go-only` view returns the original baseline and a paged `go_only` object. I
 
 ### Weekly audit coverage
 
-The [weekly maintenance workflow](../.github/workflows/symbolmap-maintenance-weekly.md) keeps one agent session, but validates completion independently before allowing a PR or `noop`. Its pre-agent step builds a trusted validator and freezes an `audit-plan.json` with a flat `items` list for:
+The [weekly maintenance workflow](../.github/workflows/symbolmap-maintenance-weekly.md) keeps one agent session, but validates completion independently before allowing a PR or `noop`. Scheduled runs rotate through 16 assessment shards; a full set of successful, unmodified scheduled runs covers the complete assessed catalog. API/member/behavior and Go-only items are not sharded and remain covered every run. Manual dispatch can select a shard, and rerunning a failed run preserves its shard. Manually overriding a scheduled shard requires backfilling the skipped shard. The pre-agent step builds a trusted validator and freezes an `audit-plan.json` with a flat `items` list for:
 
-- Every original assessed leaf, including all statuses and out-of-inventory-scope assessments.
+- Every original assessed leaf in the selected shard, including all statuses and out-of-inventory-scope assessments.
 - Every API-report entry and exported member of added types/packages.
 - Every recent commit/file diff, including behavioral changes without API changes.
 - Existing Go-only assessments, counted separately from .NET leaves.
 
-`go -C _catalog run ./cmd/symbolmap audit-plan -changes <complete-changes.json> -patch <recent-go-changes.patch>` creates the plan without changing the catalog. Each item has an `id`, `kind`, and `subject`. It requires the complete unfiltered `changes` report and the matching indexed Go checkout. It preserves original API/assessment indexes, pinned source revisions, parent API IDs for additional members, and complete patch line ranges. The agent groups items into bounded review batches following the workflow prompt; batch IDs, grouping, and size limits are not part of the coverage format.
+`go -C _catalog run ./cmd/symbolmap audit-plan -changes <complete-changes.json> -patch <recent-go-changes.patch>` creates an unsharded schema-version 2 plan without changing the catalog. `-assessment-shard N -assessment-shards 16` selects one zero-based shard of assessment leaves while keeping the other item kinds complete. The plan records `assessment_shard`, `assessment_shards`, and `assessment_total`; assessment item IDs retain their original full-catalog indexes. Each item has an `id`, `kind`, and `subject`. It requires the complete unfiltered `changes` report and the matching indexed Go checkout. It preserves original API/assessment indexes, pinned source revisions, parent API IDs for additional members, and complete patch line ranges. The agent groups items into bounded review batches following the workflow prompt; batch IDs, grouping, and size limits are not part of the coverage format.
 
 Reviewers return one receipt per item as a JSON stream, conventionally one object per line:
 

@@ -657,6 +657,9 @@ func GoOnly() {}
 	var plan auditPlan
 	decodeOutput(t, planOutput, &plan)
 	original := readMappings(t, "-file", catalogFile, "-assessed", "-limit=0")
+	if plan.AssessmentShard != 0 || plan.AssessmentShards != 1 || plan.AssessmentTotal != original.Page.Total {
+		t.Fatalf("incorrect default assessment shard metadata: %+v", plan)
+	}
 	var assessments, apiItems, behaviorItems, goOnlyItems int
 	members := make(map[string]auditItem)
 	patchLines := strings.Split(patch, "\n")
@@ -742,6 +745,87 @@ func GoOnly() {}
 		}
 	}
 	check(t, plan, auditReceipts(plan), "")
+	t.Run("assessment sharding", func(t *testing.T) {
+		seen := make(map[int]bool)
+		for shard := range 2 {
+			shardArgs := append(slices.Clone(planArgs), fmt.Sprintf("-assessment-shard=%d", shard), "-assessment-shards=2")
+			var shardPlan auditPlan
+			decodeOutput(t, commandOutput(t, shardArgs...), &shardPlan)
+			if shardPlan.AssessmentShard != shard || shardPlan.AssessmentShards != 2 || shardPlan.AssessmentTotal != original.Page.Total {
+				t.Fatalf("incorrect shard metadata: %+v", shardPlan)
+			}
+			wantAssessments := 0
+			for index := shard; index < original.Page.Total; index += 2 {
+				wantAssessments++
+			}
+			gotAssessments := 0
+			for _, item := range shardPlan.Items {
+				if item.Kind != "assessment" {
+					continue
+				}
+				index, err := strconv.Atoi(strings.TrimPrefix(item.ID, "assessment:"))
+				if err != nil || index%2 != shard || seen[index] {
+					t.Fatalf("assessment %q is outside shard %d or duplicated", item.ID, shard)
+				}
+				seen[index] = true
+				gotAssessments++
+			}
+			if gotAssessments != wantAssessments {
+				t.Fatalf("shard %d contains %d assessments, want %d", shard, gotAssessments, wantAssessments)
+			}
+			planFile := writeAuditJSON(t, fmt.Sprintf("shard-%d-plan.json", shard), shardPlan)
+			data, err := os.ReadFile(planFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resultsFile := writeAuditReceipts(t, auditReceipts(shardPlan))
+			args := []string{"audit-check", "-plan", planFile, "-plan-sha256", fmt.Sprintf("%x", sha256.Sum256(data)), "-results", resultsFile}
+			var coverage auditCoverage
+			decodeOutput(t, commandOutput(t, args...), &coverage)
+			if coverage.Items["assessment"] != wantAssessments || coverage.Items["api"] != apiItems ||
+				coverage.Items["member"] != len(members) || coverage.Items["behavior"] != behaviorItems ||
+				coverage.Items["go-only"] != 1 {
+				t.Fatalf("incorrect sharded coverage: %+v", coverage)
+			}
+		}
+		if len(seen) != original.Page.Total {
+			t.Fatalf("shards cover %d of %d assessments", len(seen), original.Page.Total)
+		}
+		incompleteArgs := append(slices.Clone(planArgs), "-assessment-shard=0", "-assessment-shards=2")
+		var incomplete auditPlan
+		decodeOutput(t, commandOutput(t, incompleteArgs...), &incomplete)
+		removed := false
+		incomplete.Items = slices.DeleteFunc(incomplete.Items, func(item auditItem) bool {
+			if item.Kind == "assessment" && !removed {
+				removed = true
+				return true
+			}
+			return false
+		})
+		if !removed {
+			t.Fatal("test catalog has no assessment to remove")
+		}
+		planFile := writeAuditJSON(t, "incomplete-shard-plan.json", incomplete)
+		data, err := os.ReadFile(planFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resultsFile := writeAuditReceipts(t, auditReceipts(incomplete))
+		args := []string{"audit-check", "-plan", planFile, "-plan-sha256", fmt.Sprintf("%x", sha256.Sum256(data)), "-results", resultsFile}
+		var out, diagnostics bytes.Buffer
+		err = run(args, &out, &diagnostics)
+		if err == nil || !strings.Contains(err.Error(), "assessment items") || out.Len() != 0 {
+			t.Fatalf("incomplete shard plan should fail without a success report; got %v, output=%s", err, out.String())
+		}
+		for _, shard := range []string{"-assessment-shard=-1", "-assessment-shard=2"} {
+			args := append(slices.Clone(planArgs), "-assessment-shards=2", shard)
+			var out, diagnostics bytes.Buffer
+			err := run(args, &out, &diagnostics)
+			if err == nil || !strings.Contains(err.Error(), "assessment shard") {
+				t.Fatalf("invalid shard %q should fail, got %v", shard, err)
+			}
+		}
+	})
 	for _, test := range []struct {
 		name string
 		want string
@@ -906,7 +990,7 @@ func TestAuditSourceRevisions(t *testing.T) {
 		Old: reconciliationGoInventory{Commit: strings.Repeat("4", 40)},
 		New: reconciliationGoInventory{Commit: strings.Repeat("5", 40)},
 	}}
-	plan, err := makeAuditPlan(catalog, changes, goInventory{}, "")
+	plan, err := makeAuditPlan(catalog, changes, goInventory{}, "", 0, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -924,7 +1008,7 @@ func TestAuditSourceRevisions(t *testing.T) {
 		}
 	}
 	catalog.Dotnet.Assemblies["Core"] = symbolcatalog.Assembly{InformationalVersion: "1.0.0+unknown"}
-	if _, err := makeAuditPlan(catalog, changes, goInventory{}, ""); err == nil {
+	if _, err := makeAuditPlan(catalog, changes, goInventory{}, "", 0, 1); err == nil {
 		t.Fatal("unknown assembly provenance must not fall back to the baseline")
 	}
 }

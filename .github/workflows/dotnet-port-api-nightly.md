@@ -17,25 +17,30 @@ checkout:
    ref: main
    fetch-depth: 0
 steps:
-   - name: Fetch inventoried .NET reference
+   - name: Fetch inventoried .NET references
      shell: bash
      working-directory: ${{ github.workspace }}
      run: |
         set -euo pipefail
-        upstream_sha="$(jq -er '
-          [.dotnet.assemblies[].informational_version
-            | if type == "string" and test("\\+[0-9a-fA-F]{40}$")
-              then split("+")[-1] | ascii_downcase
-              else error("Inventory assembly lacks a full source commit") end]
-          | unique
-          | if length == 1 then .[0]
-            else error("Inventory assemblies must identify one source commit") end
-                  ' _catalog/dotnet-go-sdk-symbol-mapping.json)"
-        git fetch --no-tags https://github.com/microsoft/agent-framework.git "$upstream_sha"
-        test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$upstream_sha"
-        git cat-file -e "${upstream_sha}:dotnet/src"
-        git cat-file -e "${upstream_sha}:dotnet/tests"
-        printf 'DOTNET_UPSTREAM_SHA=%s\n' "$upstream_sha" >> "$GITHUB_ENV"
+        data=/tmp/gh-aw/agent/dotnet-port-api
+        mkdir -p "$data"
+        sources="$data/dotnet-source-revisions.json"
+        jq -er '
+          [.dotnet.assemblies | to_entries[]
+            | .key as $assembly
+            | .value.informational_version as $version
+            | if ($version | type) == "string" and ($version | test("\\+[0-9a-fA-F]{40}$"))
+              then {key: $assembly, value: ($version | split("+")[-1] | ascii_downcase)}
+              else error("Inventory assembly lacks a full source commit: " + $assembly) end]
+          | if length == 0 then error("Inventory contains no assemblies") else from_entries end
+        ' _catalog/dotnet-go-sdk-symbol-mapping.json > "$sources"
+        while IFS= read -r upstream_sha; do
+           git fetch --no-tags https://github.com/microsoft/agent-framework.git "$upstream_sha"
+           test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$upstream_sha"
+           git cat-file -e "${upstream_sha}:dotnet/src"
+           git cat-file -e "${upstream_sha}:dotnet/tests"
+        done < <(jq -er 'values | unique[]' "$sources")
+        printf 'DOTNET_SOURCE_REVISIONS_FILE=%s\n' "$sources" >> "$GITHUB_ENV"
    - name: Prepare complete catalog gaps
      shell: bash
      working-directory: ${{ github.workspace }}
@@ -76,13 +81,14 @@ tools:
    github:
       toolsets: [context, repos, issues, pull_requests]
 safe-outputs:
-   github-app:
-      client-id: Iv23liUO5H4lTSrArWgE
-      private-key: ${{ secrets.GHMANAGER_GITHUBAPP_MICROSOFT_AGENT_FRAMEWORK_FOR_GO_PRIVATE_KEY_PEM }}
+   github-token: ${{ secrets.GITHUB_TOKEN }}
    max-patch-size: 4096
    noop:
       report-as-issue: false
    create-pull-request:
+      github-app:
+         client-id: Iv23liUO5H4lTSrArWgE
+         private-key: ${{ secrets.GHMANAGER_GITHUBAPP_MICROSOFT_AGENT_FRAMEWORK_FOR_GO_PRIVATE_KEY_PEM }}
       max: 1
       title-prefix: "[dotnet-port-api] "
       draft: true
@@ -113,20 +119,22 @@ Work as a single agent; do not delegate or launch sub-agents. Complete selection
 
 ## Evidence
 
-Work from `${{ github.workspace }}`. Setup derives `DOTNET_UPSTREAM_SHA` from the common full commit suffix in `_catalog/dotnet-go-sdk-symbol-mapping.json` `dotnet.assemblies` metadata, fetches that exact commit, and verifies its source/test trees. Missing or conflicting provenance fails setup. Use this commit for source, tests, history, and evidence links; do not refetch, switch to an upstream branch, or substitute `main`, a newer release, or the catalog's historical baseline.
+Work from `${{ github.workspace }}`. Setup derives each assembly's full commit suffix from `_catalog/dotnet-go-sdk-symbol-mapping.json` `dotnet.assemblies` metadata, fetches every distinct commit, and verifies its source/test trees. Missing provenance fails setup. Use the selected row's assembly commit for source, tests, history, and evidence links; do not refetch, switch to an upstream branch, or substitute `main`, a newer release, or the catalog's historical baseline.
 
-Use the supplied environment variable directly; do not derive another SHA or grep hashes from the inventory. Package/assembly `sha256` values are checksums, not Git revisions. Before selection, run:
+Resolve the exact pinned commit for each selected row from `DOTNET_SOURCE_REVISIONS_FILE`; do not derive another SHA or grep hashes from the inventory. Package/assembly `sha256` values are checksums, not Git revisions. Before selection, run:
 
 ```bash
-git cat-file -e "${DOTNET_UPSTREAM_SHA:?Missing prepared revision}^{commit}"
-git ls-tree -r --name-only "$DOTNET_UPSTREAM_SHA" -- dotnet/src dotnet/tests
+assembly="<assembly from the selected catalog row>"
+dotnet_sha="$(jq -er --arg assembly "$assembly" '.[$assembly] // error("missing assembly source revision")' "${DOTNET_SOURCE_REVISIONS_FILE:?Missing prepared revisions}")"
+git cat-file -e "${dotnet_sha}^{commit}"
+git ls-tree -r --name-only "$dotnet_sha" -- dotnet/src dotnet/tests
 ```
 
-Read source/tests from that object database with `git show "$DOTNET_UPSTREAM_SHA:dotnet/<path>"`; the Go worktree and its `HEAD` do not contain the upstream files. Use `git grep` at the same SHA or the tree listing to locate declarations/tests before GitHub code search. A failed lookup of another hash does not establish that the prepared revision is absent.
+Read source/tests from that object database with `git show "$dotnet_sha:dotnet/<path>"`; the Go worktree and its `HEAD` do not contain the upstream files. Use `git grep -n '<symbol>' "$dotnet_sha" -- dotnet/src dotnet/tests` or the tree listing to locate declarations/tests before GitHub code search. A failed lookup of another hash does not establish that the prepared revision is absent.
 
 If a tool saves oversized output to a temporary path, read that file in ranges or extract its content with `jq`; the preview limit is not lost evidence. If the SHA or path was corrected, retry the local read before reporting a source blocker. Include the exact command and error for the prepared revision when source remains unavailable.
 
-Setup exports the complete catalog gap report to `DOTNET_GAPS_FILE` using `symbolmap gaps -limit 0`. Its `mappings` array contains every assessed gap; `page.total` is the full count. Each row uses `namespace`, `dotnet`, `kind`, `status`, `go_symbols`, and `note`; there are no `entry`, `type`, or `member` fields. Identify leaves by their actual `namespace` and `dotnet` values, never array positions. Use this prepared file, not a new first-page query. A failed query or zero matching rows does not verify a selected leaf; correct the field names and recover the exact row before proceeding.
+Setup exports the complete catalog gap report to `DOTNET_GAPS_FILE` using `symbolmap gaps -limit 0`. Its `mappings` array contains every assessed gap; `page.total` is the full count. Each row uses `namespace`, `dotnet`, `assembly`, `kind`, `status`, `go_symbols`, and `note`; there are no `entry`, `type`, or `member` fields. Identify leaves by their actual `namespace`, `dotnet`, and `assembly` values, never array positions. `DOTNET_SOURCE_REVISIONS_FILE` maps each exact assembly name to its full pinned source commit. For every selected row, resolve its own `assembly` with `jq -er --arg assembly "$assembly" '.[$assembly] // error("missing assembly source revision")' "$DOTNET_SOURCE_REVISIONS_FILE"` and inspect that commit. Never assume all assemblies share one revision. Use the prepared files, not a new first-page query. A failed query or zero matching rows does not verify a selected leaf; correct the field names and recover the exact row before proceeding.
 
 The unified catalog is read-only. Release/package-scope upgrades and declaration refreshes are separate maintainer work. The original baseline records historical evidence, not a different porting target or the latest inspection of every assessment. Weekly mapping maintenance updates assessments after the port merges, using published Go commits; inspection evidence belongs in the PR discussion, not catalog review records.
 
@@ -144,7 +152,7 @@ When either recorded duplicate search reports integrity-filtered results, conser
 
 ## Review and selection
 
-Verify `DOTNET_UPSTREAM_SHA` and screen every row of `DOTNET_GAPS_FILE`, reading remaining ranges if a preview is cut off. Record the screened count and `page.total`; an unreadable or incompletely screened report is incomplete selection, not proof of no work. Keep selection read-only: group related catalog leaves into coherent candidates and inspect at most three promising groups in depth.
+Verify the assembly-specific revisions in `DOTNET_SOURCE_REVISIONS_FILE` and screen every row of `DOTNET_GAPS_FILE`, reading remaining ranges if a preview is cut off. Record the screened count and `page.total`; an unreadable or incompletely screened report is incomplete selection, not proof of no work. Keep selection read-only: group related catalog leaves into coherent candidates and inspect at most three promising groups in depth.
 
 For each group, record its exact `namespace` and `dotnet` identities, assessed status/note, source evidence, classification, concrete public API/capability delta, and duplicate-check outcome. A `partial` limitation is not a verified intentional omission. Required exported enums, fields, or method results are API work, including representation gaps; public API or serialization changes alone do not make a coherent port too broad. Corrections to existing type checks, conversions, usage counters, or callbacks without a new capability or exported-surface change are fix-only work, not a smaller substitute port.
 

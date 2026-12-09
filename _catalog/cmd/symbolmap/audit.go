@@ -38,13 +38,16 @@ type auditItem struct {
 }
 
 type auditPlan struct {
-	Version       int             `json:"schema_version"`
-	GoRepository  string          `json:"go_repository"`
-	Head          string          `json:"head"`
-	OldHead       string          `json:"old_head"`
-	DotnetSources []auditRevision `json:"dotnet_sources"`
-	RecentCommits []string        `json:"recent_commits"`
-	Items         []auditItem     `json:"items"`
+	Version          int             `json:"schema_version"`
+	GoRepository     string          `json:"go_repository"`
+	Head             string          `json:"head"`
+	OldHead          string          `json:"old_head"`
+	DotnetSources    []auditRevision `json:"dotnet_sources"`
+	RecentCommits    []string        `json:"recent_commits"`
+	AssessmentShard  int             `json:"assessment_shard"`
+	AssessmentShards int             `json:"assessment_shards"`
+	AssessmentTotal  int             `json:"assessment_total"`
+	Items            []auditItem     `json:"items"`
 }
 
 type auditEvidence struct {
@@ -71,6 +74,7 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 	flags.SetOutput(diagnostics)
 	var options reportOptions
 	var changesFile, patchFile, planFile, planHash, resultsFile string
+	var assessmentShard, assessmentShards int
 	type requiredFlag struct {
 		name  string
 		value *string
@@ -81,6 +85,8 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 		flags.StringVar(&options.file, "file", defaultCatalogFile, "catalog path")
 		flags.StringVar(&changesFile, "changes", "", "complete changes report (required)")
 		flags.StringVar(&patchFile, "patch", "", "complete recent git log --patch output (required)")
+		flags.IntVar(&assessmentShard, "assessment-shard", 0, "zero-based assessment shard")
+		flags.IntVar(&assessmentShards, "assessment-shards", 1, "number of assessment shards")
 		required = []requiredFlag{{"changes", &changesFile}, {"patch", &patchFile}}
 	} else {
 		flags.StringVar(&planFile, "plan", "", "original audit plan (required)")
@@ -103,6 +109,9 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 	}
 	if command == "audit-check" {
 		return checkAudit(out, planFile, planHash, resultsFile)
+	}
+	if assessmentShards < 1 || assessmentShards > 1024 || assessmentShard < 0 || assessmentShard >= assessmentShards {
+		return errors.New("assessment shard must be between zero and assessment-shards minus one, with 1 to 1024 total shards")
 	}
 	catalog, err := loadCatalog(options.file)
 	if err != nil {
@@ -137,18 +146,22 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 	if err != nil {
 		return err
 	}
-	plan, err := makeAuditPlan(catalog, changes, api, string(patch))
+	plan, err := makeAuditPlan(catalog, changes, api, string(patch), assessmentShard, assessmentShards)
 	if err != nil {
 		return err
 	}
 	return writeReportJSON(out, plan)
 }
 
-func makeAuditPlan(catalog symbolcatalog.Catalog, changes goChangesReport, api goInventory, patch string) (auditPlan, error) {
+func makeAuditPlan(catalog symbolcatalog.Catalog, changes goChangesReport, api goInventory, patch string, assessmentShard, assessmentShards int) (auditPlan, error) {
 	plan := auditPlan{
-		Version: 1, GoRepository: catalog.Baseline.GoRepository,
+		Version: 2, GoRepository: catalog.Baseline.GoRepository,
 		Head: changes.New.Commit, OldHead: changes.Old.Commit,
 		Items: []auditItem{}, RecentCommits: []string{},
+		AssessmentShard: assessmentShard, AssessmentShards: assessmentShards,
+	}
+	if assessmentShards < 1 || assessmentShards > 1024 || assessmentShard < 0 || assessmentShard >= assessmentShards {
+		return auditPlan{}, errors.New("assessment shard must be between zero and assessment-shards minus one, with 1 to 1024 total shards")
 	}
 	if strings.TrimSpace(plan.GoRepository) == "" || !reconciliationCommitID(plan.Head) || !reconciliationCommitID(plan.OldHead) {
 		return auditPlan{}, errors.New("audit-plan requires full Go source commits and a repository")
@@ -230,16 +243,19 @@ func makeAuditPlan(catalog symbolcatalog.Catalog, changes goChangesReport, api g
 		if mapping.Unreviewed {
 			continue
 		}
-		source, ok := assemblySources[mapping.Assembly]
-		if !ok || mapping.unavailable || catalog.Dotnet == nil || !declarationIncludesNamespace(mapping.Namespace, catalog.Dotnet.Selection.Namespaces) {
-			source = baseline
+		if index%assessmentShards == assessmentShard {
+			source, ok := assemblySources[mapping.Assembly]
+			if !ok || mapping.unavailable || catalog.Dotnet == nil || !declarationIncludesNamespace(mapping.Namespace, catalog.Dotnet.Selection.Namespaces) {
+				source = baseline
+			}
+			plan.Items = append(plan.Items, auditItem{
+				ID: "assessment:" + strconv.Itoa(index), Kind: "assessment", Subject: mapping.Namespace + "." + mapping.Dotnet,
+				Dotnet: &source,
+			})
 		}
-		plan.Items = append(plan.Items, auditItem{
-			ID: "assessment:" + strconv.Itoa(index), Kind: "assessment", Subject: mapping.Namespace + "." + mapping.Dotnet,
-			Dotnet: &source,
-		})
 		index++
 	}
+	plan.AssessmentTotal = index
 	for _, name := range slices.Sorted(maps.Keys(catalog.GoOnly)) {
 		plan.Items = append(plan.Items, auditItem{ID: "go-only:" + name, Kind: "go-only", Subject: name})
 	}
@@ -309,10 +325,15 @@ func checkAudit(out io.Writer, planFile, planHash, resultsFile string) error {
 	if err := decodeAuditJSON(data, &plan); err != nil {
 		return fmt.Errorf("%s: %w", planFile, err)
 	}
-	if plan.Version != 1 {
+	if plan.Version != 2 {
 		return fmt.Errorf("unsupported audit plan schema %d", plan.Version)
 	}
+	if plan.AssessmentShards < 1 || plan.AssessmentShards > 1024 ||
+		plan.AssessmentShard < 0 || plan.AssessmentShard >= plan.AssessmentShards || plan.AssessmentTotal < 0 {
+		return errors.New("invalid assessment shard metadata")
+	}
 	expectedItems := make(map[string]auditItem)
+	assessmentCount := 0
 	for _, item := range plan.Items {
 		if _, exists := expectedItems[item.ID]; exists || item.ID == "" || item.Subject == "" {
 			return fmt.Errorf("invalid or duplicate planned item %q", item.ID)
@@ -322,7 +343,23 @@ func checkAudit(out io.Writer, planFile, planHash, resultsFile string) error {
 		default:
 			return fmt.Errorf("unknown audit kind %q", item.Kind)
 		}
+		if item.Kind == "assessment" {
+			indexText, ok := strings.CutPrefix(item.ID, "assessment:")
+			index, err := strconv.Atoi(indexText)
+			if !ok || err != nil || index < 0 || item.ID != "assessment:"+strconv.Itoa(index) ||
+				index >= plan.AssessmentTotal || index%plan.AssessmentShards != plan.AssessmentShard {
+				return fmt.Errorf("assessment item %q is outside the declared shard", item.ID)
+			}
+			assessmentCount++
+		}
 		expectedItems[item.ID] = item
+	}
+	expectedAssessments := 0
+	for index := plan.AssessmentShard; index < plan.AssessmentTotal; index += plan.AssessmentShards {
+		expectedAssessments++
+	}
+	if assessmentCount != expectedAssessments {
+		return fmt.Errorf("audit plan has %d assessment items; shard metadata requires %d", assessmentCount, expectedAssessments)
 	}
 	results, err := os.ReadFile(resultsFile)
 	if err != nil {
