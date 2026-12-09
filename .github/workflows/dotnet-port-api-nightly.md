@@ -34,12 +34,14 @@ steps:
               else error("Inventory assembly lacks a full source commit: " + $assembly) end]
           | if length == 0 then error("Inventory contains no assemblies") else from_entries end
         ' _catalog/dotnet-go-sdk-symbol-mapping.json > "$sources"
+        commits="$data/dotnet-source-commits.txt"
+        jq -er '[.[]] | unique[]' "$sources" > "$commits"
         while IFS= read -r upstream_sha; do
            git fetch --no-tags https://github.com/microsoft/agent-framework.git "$upstream_sha"
            test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$upstream_sha"
            git cat-file -e "${upstream_sha}:dotnet/src"
            git cat-file -e "${upstream_sha}:dotnet/tests"
-        done < <(jq -er 'values | unique[]' "$sources")
+        done < "$commits"
         printf 'DOTNET_SOURCE_REVISIONS_FILE=%s\n' "$sources" >> "$GITHUB_ENV"
    - name: Prepare complete catalog gaps
      shell: bash

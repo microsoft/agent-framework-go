@@ -45,6 +45,14 @@ type reportedMappings struct {
 	Page     *pageInfo         `json:"page,omitempty"`
 }
 
+func reportedAssessmentIdentity(mapping reportedMapping) assessmentIdentity {
+	typeName, member, _ := strings.Cut(mapping.Dotnet, ".")
+	return assessmentIdentity{
+		Assembly: mapping.Assembly, Namespace: mapping.Namespace,
+		Type: typeName, Kind: mapping.Kind, Member: member,
+	}
+}
+
 type reportedSummary struct {
 	Baseline          map[string]any `json:"baseline"`
 	DotnetSymbols     int            `json:"dotnet_symbols"`
@@ -639,6 +647,10 @@ func GoOnly() {}
 		Area: "agents", Assembly: "Core",
 		Properties: map[string]symbolcatalog.Mapping{"Name": {Status: "unmapped", GoSymbols: []string{}, Unreviewed: true}},
 	}
+	catalog.Namespaces["Example.Agents"]["Aardvark"] = symbolcatalog.Type{
+		Area: "agents", Assembly: "Core",
+		Properties: map[string]symbolcatalog.Mapping{"Name": {Status: "unmapped", GoSymbols: []string{}, Unreviewed: true}},
+	}
 	entry := catalog.Namespaces["Example.Agents"]["Agent"]
 	for i := range 25 {
 		entry.Properties[fmt.Sprintf("Extra%02d", i)] = symbolcatalog.Mapping{Status: "mapped", GoSymbols: []string{"agent.Existing"}}
@@ -657,8 +669,14 @@ func GoOnly() {}
 	var plan auditPlan
 	decodeOutput(t, planOutput, &plan)
 	original := readMappings(t, "-file", catalogFile, "-assessed", "-limit=0")
-	if plan.AssessmentShard != 0 || plan.AssessmentShards != 1 || plan.AssessmentTotal != original.Page.Total {
+	if plan.AssessmentShard != 0 || plan.AssessmentShards != 1 ||
+		plan.AssessmentTotal != original.Page.Total || plan.AssessmentCount != original.Page.Total {
 		t.Fatalf("incorrect default assessment shard metadata: %+v", plan)
+	}
+	originalByID := make(map[string]reportedMapping, len(original.Mappings))
+	for _, mapping := range original.Mappings {
+		identity := reportedAssessmentIdentity(mapping)
+		originalByID[identity.id()] = mapping
 	}
 	var assessments, apiItems, behaviorItems, goOnlyItems int
 	members := make(map[string]auditItem)
@@ -685,12 +703,10 @@ func GoOnly() {}
 			}
 		case "assessment":
 			assessments++
-			index, err := strconv.Atoi(strings.TrimPrefix(item.ID, "assessment:"))
-			if err != nil || index < 0 || index >= len(original.Mappings) {
-				t.Fatalf("invalid original assessment index: %+v", item)
-			}
-			mapping := original.Mappings[index]
-			if item.Subject != mapping.Namespace+"."+mapping.Dotnet {
+			mapping, ok := originalByID[item.ID]
+			identity := reportedAssessmentIdentity(mapping)
+			if !ok || item.AssessmentIdentity == nil || *item.AssessmentIdentity != identity ||
+				item.Subject != mapping.Namespace+"."+mapping.Dotnet {
 				t.Fatalf("assessment identity changed: %+v, %+v", item, mapping)
 			}
 		case "member":
@@ -746,7 +762,7 @@ func GoOnly() {}
 	}
 	check(t, plan, auditReceipts(plan), "")
 	t.Run("assessment sharding", func(t *testing.T) {
-		seen := make(map[int]bool)
+		seen := make(map[string]bool)
 		for shard := range 2 {
 			shardArgs := append(slices.Clone(planArgs), fmt.Sprintf("-assessment-shard=%d", shard), "-assessment-shards=2")
 			var shardPlan auditPlan
@@ -755,22 +771,23 @@ func GoOnly() {}
 				t.Fatalf("incorrect shard metadata: %+v", shardPlan)
 			}
 			wantAssessments := 0
-			for index := shard; index < original.Page.Total; index += 2 {
-				wantAssessments++
+			for _, mapping := range original.Mappings {
+				if reportedAssessmentIdentity(mapping).shard(2) == shard {
+					wantAssessments++
+				}
 			}
 			gotAssessments := 0
 			for _, item := range shardPlan.Items {
 				if item.Kind != "assessment" {
 					continue
 				}
-				index, err := strconv.Atoi(strings.TrimPrefix(item.ID, "assessment:"))
-				if err != nil || index%2 != shard || seen[index] {
+				if item.AssessmentIdentity == nil || item.AssessmentIdentity.shard(2) != shard || seen[item.ID] {
 					t.Fatalf("assessment %q is outside shard %d or duplicated", item.ID, shard)
 				}
-				seen[index] = true
+				seen[item.ID] = true
 				gotAssessments++
 			}
-			if gotAssessments != wantAssessments {
+			if gotAssessments != wantAssessments || shardPlan.AssessmentCount != wantAssessments {
 				t.Fatalf("shard %d contains %d assessments, want %d", shard, gotAssessments, wantAssessments)
 			}
 			planFile := writeAuditJSON(t, fmt.Sprintf("shard-%d-plan.json", shard), shardPlan)
@@ -790,6 +807,47 @@ func GoOnly() {}
 		}
 		if len(seen) != original.Page.Total {
 			t.Fatalf("shards cover %d of %d assessments", len(seen), original.Page.Total)
+		}
+		for _, mapping := range original.Mappings {
+			if !seen[reportedAssessmentIdentity(mapping).id()] {
+				t.Fatalf("shards omitted assessment %s.%s", mapping.Namespace, mapping.Dotnet)
+			}
+		}
+		expandedData, err := json.Marshal(catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var expandedCatalog symbolcatalog.Catalog
+		if err := json.Unmarshal(expandedData, &expandedCatalog); err != nil {
+			t.Fatal(err)
+		}
+		aardvark := expandedCatalog.Namespaces["Example.Agents"]["Aardvark"]
+		name := aardvark.Properties["Name"]
+		name.Status, name.Unreviewed, name.GoSymbols = "mapped", false, []string{"agent.Existing"}
+		aardvark.Properties["Name"] = name
+		expandedCatalog.Namespaces["Example.Agents"]["Aardvark"] = aardvark
+		expandedFile := writeAuditJSON(t, "expanded-catalog.json", expandedCatalog)
+		for shard := range 2 {
+			expandedArgs := slices.Clone(planArgs)
+			expandedArgs[2] = expandedFile
+			expandedArgs = append(expandedArgs, fmt.Sprintf("-assessment-shard=%d", shard), "-assessment-shards=2")
+			var expandedPlan auditPlan
+			decodeOutput(t, commandOutput(t, expandedArgs...), &expandedPlan)
+			if expandedPlan.AssessmentTotal != original.Page.Total+1 {
+				t.Fatalf("expanded catalog has %d assessments, want %d", expandedPlan.AssessmentTotal, original.Page.Total+1)
+			}
+			expandedIDs := make(map[string]bool)
+			for _, item := range expandedPlan.Items {
+				if item.Kind == "assessment" {
+					expandedIDs[item.ID] = true
+				}
+			}
+			for _, mapping := range original.Mappings {
+				identity := reportedAssessmentIdentity(mapping)
+				if expandedIDs[identity.id()] != (identity.shard(2) == shard) {
+					t.Fatalf("adding an earlier assessment moved %s.%s into another shard", mapping.Namespace, mapping.Dotnet)
+				}
+			}
 		}
 		incompleteArgs := append(slices.Clone(planArgs), "-assessment-shard=0", "-assessment-shards=2")
 		var incomplete auditPlan
@@ -832,7 +890,7 @@ func GoOnly() {}
 		edit func(*auditPlan, *[]auditResult)
 	}{
 		{"zero progress", "missing items", func(_ *auditPlan, receipts *[]auditResult) { *receipts = nil }},
-		{"missing original leaves", "assessment:0", func(_ *auditPlan, receipts *[]auditResult) {
+		{"missing original leaves", "assessment:", func(_ *auditPlan, receipts *[]auditResult) {
 			*receipts = slices.DeleteFunc(*receipts, func(receipt auditResult) bool { return strings.HasPrefix(receipt.ID, "assessment:") })
 		}},
 		{"missing member", "member:agent.Added.Run", func(_ *auditPlan, receipts *[]auditResult) {

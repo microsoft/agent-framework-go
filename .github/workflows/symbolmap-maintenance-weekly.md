@@ -152,7 +152,7 @@ timeout-minutes: 90
 
 # Weekly Symbol Mapping Maintenance
 
-Review the selected shard of assessed mappings in `${{ github.repository }}`, correct stale assessments, and add counterparts implemented by recent Go changes. Scheduled runs rotate through one of 16 assessment shards; a full set of successful, unmodified scheduled runs covers every assessed mapping. API/member/behavior and Go-only work remains unsharded and is reviewed on every run. Manual dispatch may select a zero-based shard from 0 to 15, and rerunning a failed workflow retains its shard. If manually overriding the scheduled shard, backfill any skipped shard. Follow the `dotnet-symbols` skill for catalog semantics and the [coverage guide](../../docs/dotnet-go-sdk-feature-comparison.md#weekly-audit-coverage) for plan and receipt formats.
+Review the selected shard of assessed mappings in `${{ github.repository }}`, correct stale assessments, and add counterparts implemented by recent Go changes. Scheduled runs rotate through one of 16 assessment shards using stable leaf identities, so adding an earlier declaration does not move existing leaves. Newly assessed leaves are picked up when their assigned shard runs; a full set of successful, unmodified runs over an unchanged catalog covers every assessed mapping. API/member/behavior and Go-only work remains unsharded and is reviewed on every run. Manual dispatch may select a zero-based shard from 0 to 15, and rerunning a failed workflow retains its shard. If manually overriding the scheduled shard, backfill any skipped shard. Follow the `dotnet-symbols` skill for catalog semantics and the [coverage guide](../../docs/dotnet-go-sdk-feature-comparison.md#weekly-audit-coverage) for plan and receipt formats.
 
 ## Scope
 
