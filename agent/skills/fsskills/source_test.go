@@ -953,6 +953,129 @@ func TestFileSource_IndentedValueOnNextLine_IsParsed(t *testing.T) {
 	}
 }
 
+func TestFileSource_PlainScalarContinuationLines_AreFolded(t *testing.T) {
+	tests := []struct {
+		name     string
+		newline  string
+		fields   []string
+		expected string
+	}{
+		{
+			name:    "continuation LF",
+			newline: "\n",
+			fields: []string{
+				"description: Extract text from PDF files. Use when",
+				"  working with PDF documents.",
+			},
+			expected: "Extract text from PDF files. Use when working with PDF documents.",
+		},
+		{
+			name:    "continuation CRLF",
+			newline: "\r\n",
+			fields: []string{
+				"description: Extract text from PDF files. Use when",
+				"  working with PDF documents.",
+			},
+			expected: "Extract text from PDF files. Use when working with PDF documents.",
+		},
+		{
+			name:    "blank line becomes newline",
+			newline: "\n",
+			fields: []string{
+				"description: First paragraph",
+				"  continues here.",
+				"",
+				"  Second paragraph.",
+			},
+			expected: "First paragraph continues here.\nSecond paragraph.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			lines := []string{"---", "name: plain-continuation"}
+			lines = append(lines, tt.fields...)
+			lines = append(lines, "license: MIT", "---", "Body.")
+			createSkillDirRaw(t, root, "plain-continuation", strings.Join(lines, tt.newline))
+
+			source := fsskills.NewSource(os.DirFS(root))
+			loaded, err := source.Skills(t.Context(), skills.SourceContext{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(loaded) != 1 {
+				t.Fatalf("expected 1 skill, got %d", len(loaded))
+			}
+			fm := loaded[0].Frontmatter
+			if fm.Description != tt.expected {
+				t.Fatalf("unexpected description: %q, want %q", fm.Description, tt.expected)
+			}
+			if fm.License != "MIT" {
+				t.Fatalf("expected license MIT after the continuation, got %q", fm.License)
+			}
+		})
+	}
+}
+
+func TestFileSource_PlainScalarContinuation_StopsAtCommentLine(t *testing.T) {
+	tests := []struct {
+		name                string
+		fields              []string
+		expectedDescription string
+	}{
+		{
+			name: "indented comment after name",
+			fields: []string{
+				"name: comment-continuation",
+				"  # documentation note",
+				"description: A skill.",
+			},
+			expectedDescription: "A skill.",
+		},
+		{
+			name: "indented comment after description continuation",
+			fields: []string{
+				"name: comment-continuation",
+				"description: Extract text from PDF files. Use when",
+				"  working with PDF documents.",
+				"",
+				"  # documentation note",
+			},
+			expectedDescription: "Extract text from PDF files. Use when working with PDF documents.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			lines := []string{"---"}
+			lines = append(lines, tt.fields...)
+			lines = append(lines, "license: MIT", "---", "Body.")
+			createSkillDirRaw(t, root, "comment-continuation", strings.Join(lines, "\n"))
+
+			source := fsskills.NewSource(os.DirFS(root))
+			loaded, err := source.Skills(t.Context(), skills.SourceContext{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(loaded) != 1 {
+				t.Fatalf("expected 1 skill, got %d", len(loaded))
+			}
+			fm := loaded[0].Frontmatter
+			if fm.Name != "comment-continuation" {
+				t.Fatalf("unexpected name: %q", fm.Name)
+			}
+			if fm.Description != tt.expectedDescription {
+				t.Fatalf("unexpected description: %q, want %q", fm.Description, tt.expectedDescription)
+			}
+			if fm.License != "MIT" {
+				t.Fatalf("expected license MIT, got %q", fm.License)
+			}
+		})
+	}
+}
+
 func TestFileSource_IndentedBlockScalarOnNextLine_IsFolded(t *testing.T) {
 	tests := []struct {
 		name     string
