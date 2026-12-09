@@ -5,6 +5,7 @@ package agentmode_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -194,6 +195,77 @@ func TestCustomModes_SetModeValidatesAgainstList(t *testing.T) {
 
 	if err := p.SetMode(mustSession(t, opts), "plan", false); err == nil || !strings.Contains(err.Error(), "invalid mode") {
 		t.Fatalf("expected invalid mode error for 'plan', got %v", err)
+	}
+}
+
+func TestUnreadableRestoredMode(t *testing.T) {
+	const snapshot = `{"State":{"agentModeState":{"currentMode":"execute","previousMode":42}},"ServiceID":""}`
+	for _, operation := range []string{"Invoking", "Mode", "SetMode", "mode_get", "mode_set"} {
+		t.Run(operation, func(t *testing.T) {
+			p := agentmode.New(agentmode.Config{})
+			session := agenttest.CreateSession()
+			opts := []agent.Option{agent.WithSession(session)}
+			_, tools, err := invokeProvider(p, t.Context(), nil, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(snapshot), session); err != nil {
+				t.Fatal(err)
+			}
+
+			switch operation {
+			case "Invoking":
+				_, _, err = invokeProvider(p, t.Context(), nil, opts...)
+			case "Mode":
+				if mode := p.Mode(session); mode != "" {
+					t.Errorf("Mode = %q, want empty for unreadable state", mode)
+				}
+			case "SetMode":
+				err = p.SetMode(session, "plan", false)
+			case "mode_get":
+				_, err = modeTool(t, tools, operation).Call(t.Context(), "{}")
+			case "mode_set":
+				_, err = modeTool(t, tools, operation).Call(t.Context(), `{"mode":"plan"}`)
+			}
+			if operation != "Mode" {
+				var typeErr *json.UnmarshalTypeError
+				if !errors.As(err, &typeErr) || typeErr.Field != "previousMode" {
+					t.Errorf("got %v, want a JSON type error for previousMode", err)
+				}
+			}
+			got, err := json.Marshal(session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != snapshot {
+				t.Errorf("session after %s = %s, want %s", operation, got, snapshot)
+			}
+		})
+	}
+}
+
+func TestInvokingAfterRestoredModeWasInspected(t *testing.T) {
+	p := agentmode.New(agentmode.Config{})
+	var session agent.Session
+	if err := json.Unmarshal([]byte(`{"State":{"agentModeState":{"currentMode":"execute"}}}`), &session); err != nil {
+		t.Fatal(err)
+	}
+	var inspected map[string]any
+	if ok, err := session.Get(p.StateKeys()[0], &inspected); !ok || err != nil {
+		t.Fatalf("inspect mode state: ok=%v, err=%v", ok, err)
+	}
+	if got := p.Mode(&session); got != "execute" {
+		t.Errorf("Mode = %q, want execute", got)
+	}
+	if ok, err := session.Get(p.StateKeys()[0], &inspected); !ok || err != nil {
+		t.Errorf("read cached map after Mode: ok=%v, err=%v", ok, err)
+	}
+	_, opts, err := invokeProvider(p, t.Context(), nil, agent.WithSession(&session))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collectInstructions(opts); !strings.Contains(got, "You are currently operating in the execute mode.") {
+		t.Errorf("missing execute-mode instructions in %q", got)
 	}
 }
 
