@@ -4,8 +4,10 @@ package checkpoint
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -45,6 +47,8 @@ type FileSystemJSONStore struct {
 //
 // An error is returned if rootDir cannot be created or resolved, if the store is
 // already in use by another process, or if the existing index is corrupted.
+// A torn or unterminated final record, as left behind by a crash between
+// appends, is repaired on load instead.
 func NewFileSystemJSONStore(rootDir string) (*FileSystemJSONStore, error) {
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return nil, fmt.Errorf("jsonstore: create root dir: %w", err)
@@ -184,33 +188,84 @@ func (s *FileSystemJSONStore) loadIndex() error {
 		return fmt.Errorf("jsonstore: load index: %w", err)
 	}
 
-	scanner := bufio.NewScanner(s.indexFile)
-	scanner.Buffer(nil, 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		var entry indexEntry
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
+	// The index is an append-only JSONL file with one synced append per entry.
+	// A crash mid-append can leave a torn final record, and a record whose
+	// terminating newline was lost would fuse with the next append. Both are
+	// repaired here so the store stays usable; a malformed record in the
+	// middle of the file is still reported as corruption.
+	//
+	// Records are read one at a time rather than reading the whole file into a
+	// buffer: the decoded index and its deduplication map already scale with
+	// the file, and buffering it as well would double the memory a large store
+	// needs just to reopen.
+	reader := bufio.NewReader(s.indexFile)
+	var offset int64
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		switch {
+		case readErr == nil:
+			if err := s.decodeIndexLine(line); err != nil {
+				return err
+			}
+			offset += int64(len(line))
+		case errors.Is(readErr, io.EOF) && len(line) > 0:
+			// The final record has no terminating newline. Accept it when it
+			// still forms a valid entry and terminate it; otherwise it is torn
+			// and is dropped so subsequent appends remain parseable.
+			if len(bytes.TrimSpace(line)) > 0 && s.decodeIndexLine(line) == nil {
+				if _, werr := s.indexFile.WriteAt([]byte{'\n'}, offset+int64(len(line))); werr != nil {
+					return fmt.Errorf("jsonstore: repair unterminated index record: %w", werr)
+				}
+			} else if terr := s.indexFile.Truncate(offset); terr != nil {
+				return fmt.Errorf("jsonstore: repair torn index record: %w", terr)
+			}
+			if err := s.indexFile.Sync(); err != nil {
+				return fmt.Errorf("jsonstore: sync repaired index: %w", err)
+			}
+			if _, err := s.indexFile.Seek(0, io.SeekEnd); err != nil {
+				return fmt.Errorf("jsonstore: seek index: %w", err)
+			}
+			return nil
+		case errors.Is(readErr, io.EOF):
+			// Clean end of file at a record boundary: nothing to repair.
+			if _, err := s.indexFile.Seek(0, io.SeekEnd); err != nil {
+				return fmt.Errorf("jsonstore: seek index: %w", err)
+			}
+			return nil
+		default:
+			return fmt.Errorf("jsonstore: load index: %w", readErr)
 		}
-		info := entry.info()
-		if err := validateCheckpointInfo(info); err != nil {
-			return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
-		}
-		if entry.FileName == "" {
-			entry.FileName = checkpointFileName(info.SessionID, info)
-		}
-		if _, exists := s.checkpointIndex[info]; exists {
-			continue
-		}
-		s.index = append(s.index, entry)
-		s.checkpointIndex[info] = struct{}{}
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("jsonstore: load index: %w", err)
+}
+
+// decodeIndexLine decodes and records one JSONL index record. Blank lines are
+// ignored; any other undecodable line is reported as index corruption.
+func (s *FileSystemJSONStore) decodeIndexLine(line []byte) error {
+	if len(bytes.TrimSpace(line)) == 0 {
+		return nil
 	}
-	if _, err := s.indexFile.Seek(0, io.SeekEnd); err != nil {
-		return fmt.Errorf("jsonstore: seek index: %w", err)
+	var entry indexEntry
+	if err := json.Unmarshal(line, &entry); err != nil {
+		return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
 	}
+	return s.addIndexEntry(entry)
+}
+
+// addIndexEntry validates a decoded index entry and records it, ignoring
+// duplicates. It is only called while loading the index under the store lock.
+func (s *FileSystemJSONStore) addIndexEntry(entry indexEntry) error {
+	info := entry.info()
+	if err := validateCheckpointInfo(info); err != nil {
+		return fmt.Errorf("jsonstore: could not load store at %q; index corrupted: %w", s.root.Name(), err)
+	}
+	if entry.FileName == "" {
+		entry.FileName = checkpointFileName(info.SessionID, info)
+	}
+	if _, exists := s.checkpointIndex[info]; exists {
+		return nil
+	}
+	s.index = append(s.index, entry)
+	s.checkpointIndex[info] = struct{}{}
 	return nil
 }
 
