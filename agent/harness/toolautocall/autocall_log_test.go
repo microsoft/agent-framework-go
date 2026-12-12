@@ -79,13 +79,13 @@ func TestAutocall_LogsFunctionRequestedTermination(t *testing.T) {
 			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().
 				AddFunctionCall("call", "TestFunc", `{}`).Build()}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{Logger: logger})},
+				Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{Logger: logger}),
 			}, agent.Config{
 				Tools: []tool.Tool{fn},
-				FunctionMiddlewares: []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				Middlewares: []agent.Middleware{agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 					invocation.Terminate = true
-					return next(ctx, invocation)
-				}},
+					return next(ctx)
+				}}},
 			})
 			if _, err := a.RunText(t.Context(), "run").Collect(); err != nil {
 				t.Fatal(err)
@@ -418,8 +418,8 @@ func TestAutocall_LogsFunctionRequiresApproval(t *testing.T) {
 			Build(),
 	}
 
-	for _, err := range toolautocall.New(toolautocall.Config{Logger: log}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{Logger: log})(runner.Run)
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.NewText("hello")},
 		agent.WithTool(testTool),
@@ -455,8 +455,8 @@ func TestAutocall_LogsApprovalResponseAndRejection(t *testing.T) {
 		Responses: agenttest.NewResponseBuilder().AddText("done").Build(),
 	}
 
-	for _, err := range toolautocall.New(toolautocall.Config{Logger: log, NewID: func() string { return "" }}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{Logger: log, NewID: func() string { return "" }})(runner.Run)
+	for _, err := range runLoop(
 		t.Context(),
 		input,
 	) {

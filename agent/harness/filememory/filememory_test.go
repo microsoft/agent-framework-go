@@ -1511,8 +1511,8 @@ func TestProvider_AgentRunsUseMemoryToolsAndIndex(t *testing.T) {
 				AddText("remembered").
 				Build()}
 			a := agent.New(agent.ProviderConfig{
-				Run:         runner.Run,
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run:     runner.Run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
 				ContextProviders: []agent.ContextProvider{p},
 			})
@@ -1558,9 +1558,9 @@ func TestProvider_ConcurrentToolsWithTodo(t *testing.T) {
 			runner := &agenttest.Runner{Responses: builder.Build()}
 			a := agent.New(agent.ProviderConfig{
 				Run: runner.Run,
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{
+				RunLoop: toolautocall.New(toolautocall.Config{
 					AllowConcurrentInvocations: true,
-				})},
+				}),
 			}, agent.Config{
 				ContextProviders: []agent.ContextProvider{p, todos},
 			})

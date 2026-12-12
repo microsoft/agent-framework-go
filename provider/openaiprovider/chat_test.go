@@ -255,7 +255,7 @@ func TestChatCompletionsAgent_FunctionInvocationMiddleware(t *testing.T) {
 					toolCalls++
 					return "found", nil
 				})
-				middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 					middlewareCalls++
 					if invocation.Function != fn || invocation.CallID != "call-1" {
 						t.Errorf("unexpected invocation: %#v", invocation)
@@ -263,9 +263,10 @@ func TestChatCompletionsAgent_FunctionInvocationMiddleware(t *testing.T) {
 					if block {
 						return "blocked", nil
 					}
-					return next(ctx, invocation)
-				})
-				cfg := agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}}
+					return next(ctx)
+				}}
+
+				cfg := agent.Config{Middlewares: []agent.Middleware{middleware}}
 				autoCall := &toolautocall.Config{}
 				switch source {
 				case "configured":
@@ -881,9 +882,8 @@ func TestChatAgentConfigEnablesMessageInjectionInsideToolAutoCall(t *testing.T) 
 	defer server.Close()
 
 	session := &agent.Session{}
-	injection := &agent.MessageInjector{}
 	inject := functool.MustNew(functool.Config{Name: "Inject"}, func(context.Context, struct{}) (string, error) {
-		if err := injection.EnqueueMessages(session, message.NewText("injected follow-up")); err != nil {
+		if err := session.EnqueueMessages(message.NewText("injected follow-up")); err != nil {
 			return "", err
 		}
 		return "ok", nil
@@ -893,8 +893,8 @@ func TestChatAgentConfigEnablesMessageInjectionInsideToolAutoCall(t *testing.T) 
 		openaiprovider.AgentConfig{
 			Model: "gpt-4o-mini",
 			Config: agent.Config{
-				MessageInjector: injection,
-				Tools:           []tool.Tool{inject},
+				EnableMessageInjection: true,
+				Tools:                  []tool.Tool{inject},
 			},
 		},
 	)
@@ -1059,6 +1059,147 @@ func TestChatLegacyFunctionCallFinishReasonNormalized_Streaming(t *testing.T) {
 	}
 	if len(reasons) == 0 || reasons[len(reasons)-1] != "tool_calls" {
 		t.Errorf("streaming finish reasons = %v, want a terminal tool_calls", reasons)
+	}
+}
+
+func TestChatLegacyFunctionCallContent(t *testing.T) {
+	const legacy = `"function_call":{"name":"lookup","arguments":"{\"query\":\"green\"}"}`
+	const modern = `"tool_calls":[{"index":0,"id":"call-modern","type":"function","function":{"name":"modern","arguments":"{}"}}]`
+	for _, tc := range []struct {
+		name     string
+		message  string
+		deltas   []string
+		wantName string
+		wantArgs string
+		wantID   string
+	}{
+		{
+			name:    "legacy",
+			message: legacy,
+			deltas: []string{
+				`"function_call":{"name":"look","arguments":"{\"query\":"}`,
+				`"function_call":{"name":"up","arguments":"\"green\"}"}`,
+			},
+			wantName: "lookup",
+			wantArgs: `{"query":"green"}`,
+		},
+		{
+			name:     "modern takes precedence",
+			message:  legacy + "," + modern,
+			deltas:   []string{legacy, modern},
+			wantName: "modern",
+			wantArgs: "{}",
+			wantID:   "call-modern",
+		},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						for _, delta := range tc.deltas {
+							_, _ = fmt.Fprintf(w, `data: {"id":"c","choices":[{"index":0,"delta":{%s}}]}`+"\n\n", delta)
+						}
+						_, _ = io.WriteString(w, `data: {"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"function_call"}]}`+"\n\ndata: [DONE]\n\n")
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"id":"c","choices":[{"index":0,"message":{"role":"assistant",%s},"finish_reason":"function_call"}]}`, tc.message)
+				}))
+				defer server.Close()
+
+				resp, err := newTestClient(server).RunText(t.Context(), "hello", agent.Stream(stream)).Collect()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var calls []*message.FunctionCallContent
+				for content := range resp.Contents() {
+					if call, ok := content.(*message.FunctionCallContent); ok {
+						calls = append(calls, call)
+					}
+				}
+				if resp.FinishReason != "tool_calls" || len(calls) != 1 {
+					t.Fatalf("finish reason %q, got %d calls, want tool_calls and one call", resp.FinishReason, len(calls))
+				}
+				call := calls[0]
+				if call.Name != tc.wantName || call.Arguments != tc.wantArgs || call.InformationalOnly {
+					t.Errorf("got %+v, want callable %s(%s)", call, tc.wantName, tc.wantArgs)
+				}
+				if call.CallID == "" || tc.wantID != "" && call.CallID != tc.wantID {
+					t.Errorf("unexpected call ID %q", call.CallID)
+				}
+			})
+		}
+	}
+}
+
+func TestChatLegacyFunctionCallRoundTrip(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload, reason string
+				switch requests.Add(1) {
+				case 1:
+					payload = `"function_call":{"name":"lookup","arguments":"{\"query\":\"green\"}"}`
+					reason = "function_call"
+				case 2:
+					var body struct {
+						Messages []struct {
+							Role       string
+							Content    string
+							ToolCalls  []struct{ ID string } `json:"tool_calls"`
+							ToolCallID string                `json:"tool_call_id"`
+						}
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+						return
+					}
+					if len(body.Messages) != 3 || len(body.Messages[1].ToolCalls) != 1 {
+						t.Errorf("expected one assistant call and its result, got %+v", body.Messages)
+						return
+					}
+					id := body.Messages[1].ToolCalls[0].ID
+					result := body.Messages[2]
+					if body.Messages[1].Role != "assistant" || id == "" || result.Role != "tool" || result.ToolCallID != id || result.Content != "found" {
+						t.Errorf("assistant call ID %q, tool result %+v", id, result)
+					}
+					payload = `"content":"done"`
+					reason = "stop"
+				default:
+					t.Error("unexpected additional request")
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, `data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant",%s},"finish_reason":%q}]}`+"\n\ndata: [DONE]\n\n", payload, reason)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"c","choices":[{"index":0,"message":{"role":"assistant",%s},"finish_reason":%q}]}`, payload, reason)
+			}))
+			defer server.Close()
+
+			var queries []string
+			fn := functool.MustNew(functool.Config{Name: "lookup"}, func(_ context.Context, args struct {
+				Query string `json:"query"`
+			},
+			) (string, error) {
+				queries = append(queries, args.Query)
+				return "found", nil
+			})
+			client := openai.NewClient(option.WithBaseURL(server.URL), option.WithAPIKey("test"), option.WithMaxRetries(0))
+			a := openaiprovider.NewChatCompletionsAgent(client, openaiprovider.AgentConfig{Model: "test"})
+			response, err := a.RunText(t.Context(), "look up green", agent.WithTool(fn), agent.Stream(stream)).Collect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 2 || !slices.Equal(queries, []string{"green"}) || response.String() != "done" {
+				t.Errorf("requests=%d queries=%v response=%q", requests.Load(), queries, response.String())
+			}
+		})
 	}
 }
 

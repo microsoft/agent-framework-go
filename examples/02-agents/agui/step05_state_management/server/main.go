@@ -30,7 +30,7 @@ var _ = demo.NewLogger(
 )
 
 func main() {
-	stateSnapshotMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	stateSnapshotMiddleware := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			for update, err := range next(ctx, messages, opts...) {
 				if err != nil {
@@ -61,7 +61,7 @@ func main() {
 				}
 			}
 		}
-	})
+	}}
 
 	token := demo.FoundryTokenCredential()
 

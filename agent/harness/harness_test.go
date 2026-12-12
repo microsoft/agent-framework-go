@@ -624,7 +624,7 @@ func harnessGatedAgent(t *testing.T, disableBinding bool) (*agent.Agent, *int) {
 	})
 	cfg := harnessConfig(t, disabledConfig())(agent.Config{Tools: []tool.Tool{tool.ApprovalRequiredFunc(fn)}})
 	provider := harnessPortProvider()
-	provider.Middlewares = []agent.Middleware{toolautocall.New(toolautocall.Config{DisableApprovalResponseBinding: disableBinding})}
+	provider.RunLoop = toolautocall.New(toolautocall.Config{DisableApprovalResponseBinding: disableBinding})
 	return agent.New(provider, cfg), executed
 }
 
@@ -718,13 +718,20 @@ func TestHarness_AllDefaults_AllFeaturesEnabled(t *testing.T) {
 		t.Fatalf("default memory provider=%T", cfg.ContextProviders[2])
 	}
 	var tools []tool.Tool
+	session := &agent.Session{}
+	if err := session.EnqueueMessages(message.NewText("queued before the run")); err != nil {
+		t.Fatal(err)
+	}
 	provider := harnessPortProvider()
 	run := provider.Run
 	provider.Run = func(ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		tools = slices.Collect(agent.AllOptions(opts, agent.WithTool))
+		if !slices.ContainsFunc(messages, func(m *message.Message) bool { return m.String() == "queued before the run" }) {
+			t.Error("default message injection did not deliver the queued message")
+		}
 		return run(ctx, messages, opts...)
 	}
-	if _, err := agent.New(provider, cfg).RunText(t.Context(), "Hi", agent.WithSession(&agent.Session{})).Collect(); err != nil {
+	if _, err := agent.New(provider, cfg).RunText(t.Context(), "Hi", agent.WithSession(session)).Collect(); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.ContainsFunc(tools, func(t tool.Tool) bool { _, ok := t.(*hostedtool.WebSearch); return ok }) {
@@ -777,7 +784,7 @@ func TestHarness_ApprovalNotRequiredFunctionBypassing_BypassesNonApprovalToolsBy
 				}}, nil)
 			}
 		},
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}
 	response, err := agent.New(provider, cfg).RunText(t.Context(), "Hi", agent.WithSession(&agent.Session{})).Collect()
 	if err != nil {
@@ -807,7 +814,7 @@ func TestHarness_ApprovalNotRequiredFunctionBypassing_SurfacesAllApprovalsWhenDi
 				}}, nil)
 			}
 		},
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{DisableApprovalNotRequiredFunctionBypassing: true})},
+		RunLoop: toolautocall.New(toolautocall.Config{DisableApprovalNotRequiredFunctionBypassing: true}),
 	}
 	response, err := agent.New(provider, cfg).RunText(t.Context(), "Hi", agent.WithSession(&agent.Session{})).Collect()
 	if err != nil {
@@ -827,7 +834,7 @@ func TestHarness_ApprovalNotRequiredFunctionBypassing_SurfacesAllApprovalsWhenDi
 func TestConfigurePreservesCallerConfiguration(t *testing.T) {
 	h := harnessConfig(t, harness.Config{})
 	borrowed := &borrowedProvider{ContextProvider: agent.NewContextProvider(agent.ContextProviderConfig{SourceID: "caller"})}
-	middleware := &agenttest.Middleware{}
+	middleware := &agent.Hooks{Agent: (&agenttest.Middleware{}).Run}
 	customTool := agenttest.NewTool("caller-tool", "A caller tool")
 	providers := make([]agent.ContextProvider, 8)
 	providers[0] = borrowed
@@ -838,13 +845,11 @@ func TestConfigurePreservesCallerConfiguration(t *testing.T) {
 	options := make([]agent.Option, 8)
 	options[0] = agent.WithInstructions("Caller instructions.")
 	history := agent.NewInMemoryHistoryProvider(agent.InMemoryHistoryProviderConfig{})
-	injector := &agent.MessageInjector{}
 	input := agent.Config{
 		ID:                             "caller-id",
 		Name:                           "Caller",
 		Description:                    "A configured agent",
 		HistoryProvider:                history,
-		MessageInjector:                injector,
 		WarnOnHistoryProviderConflict:  new(true),
 		ThrowOnHistoryProviderConflict: new(true),
 		ClearOnHistoryProviderConflict: new(false),
@@ -857,8 +862,8 @@ func TestConfigurePreservesCallerConfiguration(t *testing.T) {
 	if got.ID != input.ID || got.Name != input.Name || got.Description != input.Description {
 		t.Fatal("agent identity changed")
 	}
-	if got.HistoryProvider != history || got.MessageInjector != injector {
-		t.Fatal("caller history or message injector was replaced")
+	if got.HistoryProvider != history {
+		t.Fatal("caller history was replaced")
 	}
 	if got.WarnOnHistoryProviderConflict != input.WarnOnHistoryProviderConflict ||
 		got.ThrowOnHistoryProviderConflict != input.ThrowOnHistoryProviderConflict ||
@@ -957,8 +962,8 @@ func TestComponentOptOuts(t *testing.T) {
 				t.Fatalf("got %d providers, %d middleware, %d tools; want %d, %d, %d",
 					len(cfg.ContextProviders), len(cfg.Middlewares), len(cfg.Tools), tc.providers, tc.middlewares, tc.tools)
 			}
-			if cfg.HistoryProvider == nil || cfg.MessageInjector == nil || !cfg.RequirePerServiceCallHistoryPersistence {
-				t.Fatal("history or message-injection defaults are missing")
+			if cfg.HistoryProvider == nil || !cfg.RequirePerServiceCallHistoryPersistence {
+				t.Fatal("history defaults are missing")
 			}
 			if cfg.WarnOnHistoryProviderConflict == nil || *cfg.WarnOnHistoryProviderConflict ||
 				cfg.ThrowOnHistoryProviderConflict == nil || *cfg.ThrowOnHistoryProviderConflict {
@@ -1798,7 +1803,7 @@ func newLocalAgent(cfg agent.Config, run agent.RunFunc) *agent.Agent {
 	return agent.New(agent.ProviderConfig{
 		ProviderName: "test",
 		Run:          run,
-		Middlewares:  []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		RunLoop:      toolautocall.New(toolautocall.Config{}),
 	}, cfg)
 }
 

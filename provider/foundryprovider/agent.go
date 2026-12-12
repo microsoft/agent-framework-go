@@ -127,10 +127,10 @@ func NewAgent(endpoint string, credential azcore.TokenCredential, target AgentTa
 	openAIOptions = append(openAIOptions, hostedAgentSessionRequestOption())
 	openAIOptions = append(openAIOptions, servedModelRequestOption())
 	config.Middlewares = append([]agent.Middleware{
-		clientHeadersMiddleware{serverAgent: serverAgent},
-		hostedAgentUserIdentityMiddleware{},
-		hostedAgentSessionMiddleware{},
-		servedModelMiddleware{},
+		agent.Hooks{Agent: clientHeadersMiddleware{serverAgent: serverAgent}.Run},
+		agent.Hooks{Agent: hostedAgentUserIdentityMiddleware{}.Run},
+		agent.Hooks{Agent: hostedAgentSessionMiddleware{}.Run},
+		agent.Hooks{Agent: servedModelMiddleware{}.Run},
 	}, config.Middlewares...)
 
 	return openaiprovider.NewResponsesAgent(openai.NewClient(openAIOptions...), openaiprovider.AgentConfig{

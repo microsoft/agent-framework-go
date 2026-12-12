@@ -579,8 +579,8 @@ func TestProvider_DynamicScripts_ApprovalPrecedesResolution(t *testing.T) {
 						}, nil)
 					}
 				}
-				middleware := toolautocall.New(toolautocall.Config{})
-				response, err := agent.ResponseStream(middleware.Run(next, t.Context(), []*message.Message{message.NewText("run")}, options...)).Collect()
+				buildLoop := toolautocall.New(toolautocall.Config{})
+				response, err := agent.ResponseStream(buildLoop(next)(t.Context(), []*message.Message{message.NewText("run")}, options...)).Collect()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -598,7 +598,7 @@ func TestProvider_DynamicScripts_ApprovalPrecedesResolution(t *testing.T) {
 						yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.NewText("done").Contents}, nil)
 					}
 				}
-				response, err = agent.ResponseStream(middleware.Run(done, t.Context(),
+				response, err = agent.ResponseStream(buildLoop(done)(t.Context(),
 					[]*message.Message{message.New(request.CreateResponse(approved, ""))}, options...,
 				)).Collect()
 				if err != nil {

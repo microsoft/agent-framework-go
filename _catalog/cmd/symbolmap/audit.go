@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,24 +28,80 @@ type auditRevision struct {
 }
 
 type auditItem struct {
-	ID        string         `json:"id"`
-	Kind      string         `json:"kind"`
-	Subject   string         `json:"subject"`
-	Parents   []string       `json:"parents,omitempty"`
-	Dotnet    *auditRevision `json:"dotnet,omitempty"`
-	Commit    string         `json:"commit,omitempty"`
-	StartLine int            `json:"start_line,omitempty"`
-	EndLine   int            `json:"end_line,omitempty"`
+	ID                 string              `json:"id"`
+	Kind               string              `json:"kind"`
+	Subject            string              `json:"subject"`
+	Parents            []string            `json:"parents,omitempty"`
+	Dotnet             *auditRevision      `json:"dotnet,omitempty"`
+	AssessmentIdentity *assessmentIdentity `json:"assessment_identity,omitempty"`
+	Commit             string              `json:"commit,omitempty"`
+	StartLine          int                 `json:"start_line,omitempty"`
+	EndLine            int                 `json:"end_line,omitempty"`
+}
+
+type assessmentIdentity struct {
+	Assembly  string `json:"assembly,omitempty"`
+	Namespace string `json:"namespace"`
+	Type      string `json:"type"`
+	Kind      string `json:"kind"`
+	Member    string `json:"member,omitempty"`
+}
+
+func assessmentIdentityForMapping(mapping mappingRow) assessmentIdentity {
+	return assessmentIdentity{
+		Assembly: mapping.Assembly, Namespace: mapping.Namespace,
+		Type: mapping.Type, Kind: mapping.Kind, Member: mapping.Member,
+	}
+}
+
+func (identity assessmentIdentity) subject() string {
+	subject := identity.Namespace + "." + identity.Type
+	if identity.Member != "" {
+		subject += "." + identity.Member
+	}
+	return subject
+}
+
+func (identity assessmentIdentity) valid() bool {
+	if identity.Namespace == "" || identity.Type == "" || !slices.Contains(kinds, identity.Kind) {
+		return false
+	}
+	return (identity.Kind == "type") == (identity.Member == "")
+}
+
+func (identity assessmentIdentity) digest() [sha256.Size]byte {
+	var key bytes.Buffer
+	for _, part := range []string{identity.Assembly, identity.Namespace, identity.Type, identity.Kind, identity.Member} {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(part)))
+		key.Write(length[:])
+		key.WriteString(part)
+	}
+	return sha256.Sum256(key.Bytes())
+}
+
+func (identity assessmentIdentity) id() string {
+	digest := identity.digest()
+	return "assessment:" + hex.EncodeToString(digest[:])
+}
+
+func (identity assessmentIdentity) shard(shards int) int {
+	digest := identity.digest()
+	return int(binary.BigEndian.Uint64(digest[:8]) % uint64(shards))
 }
 
 type auditPlan struct {
-	Version       int             `json:"schema_version"`
-	GoRepository  string          `json:"go_repository"`
-	Head          string          `json:"head"`
-	OldHead       string          `json:"old_head"`
-	DotnetSources []auditRevision `json:"dotnet_sources"`
-	RecentCommits []string        `json:"recent_commits"`
-	Items         []auditItem     `json:"items"`
+	Version          int             `json:"schema_version"`
+	GoRepository     string          `json:"go_repository"`
+	Head             string          `json:"head"`
+	OldHead          string          `json:"old_head"`
+	DotnetSources    []auditRevision `json:"dotnet_sources"`
+	RecentCommits    []string        `json:"recent_commits"`
+	AssessmentShard  int             `json:"assessment_shard"`
+	AssessmentShards int             `json:"assessment_shards"`
+	AssessmentTotal  int             `json:"assessment_total"`
+	AssessmentCount  int             `json:"assessment_count"`
+	Items            []auditItem     `json:"items"`
 }
 
 type auditEvidence struct {
@@ -71,6 +128,7 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 	flags.SetOutput(diagnostics)
 	var options reportOptions
 	var changesFile, patchFile, planFile, planHash, resultsFile string
+	var assessmentShard, assessmentShards int
 	type requiredFlag struct {
 		name  string
 		value *string
@@ -81,6 +139,8 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 		flags.StringVar(&options.file, "file", defaultCatalogFile, "catalog path")
 		flags.StringVar(&changesFile, "changes", "", "complete changes report (required)")
 		flags.StringVar(&patchFile, "patch", "", "complete recent git log --patch output (required)")
+		flags.IntVar(&assessmentShard, "assessment-shard", 0, "zero-based assessment shard")
+		flags.IntVar(&assessmentShards, "assessment-shards", 1, "number of assessment shards")
 		required = []requiredFlag{{"changes", &changesFile}, {"patch", &patchFile}}
 	} else {
 		flags.StringVar(&planFile, "plan", "", "original audit plan (required)")
@@ -103,6 +163,9 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 	}
 	if command == "audit-check" {
 		return checkAudit(out, planFile, planHash, resultsFile)
+	}
+	if assessmentShards < 1 || assessmentShards > 1024 || assessmentShard < 0 || assessmentShard >= assessmentShards {
+		return errors.New("assessment shard must be between zero and assessment-shards minus one, with 1 to 1024 total shards")
 	}
 	catalog, err := loadCatalog(options.file)
 	if err != nil {
@@ -137,18 +200,22 @@ func runAudit(command string, args []string, out, diagnostics io.Writer) error {
 	if err != nil {
 		return err
 	}
-	plan, err := makeAuditPlan(catalog, changes, api, string(patch))
+	plan, err := makeAuditPlan(catalog, changes, api, string(patch), assessmentShard, assessmentShards)
 	if err != nil {
 		return err
 	}
 	return writeReportJSON(out, plan)
 }
 
-func makeAuditPlan(catalog symbolcatalog.Catalog, changes goChangesReport, api goInventory, patch string) (auditPlan, error) {
+func makeAuditPlan(catalog symbolcatalog.Catalog, changes goChangesReport, api goInventory, patch string, assessmentShard, assessmentShards int) (auditPlan, error) {
 	plan := auditPlan{
-		Version: 1, GoRepository: catalog.Baseline.GoRepository,
+		Version: 3, GoRepository: catalog.Baseline.GoRepository,
 		Head: changes.New.Commit, OldHead: changes.Old.Commit,
 		Items: []auditItem{}, RecentCommits: []string{},
+		AssessmentShard: assessmentShard, AssessmentShards: assessmentShards,
+	}
+	if assessmentShards < 1 || assessmentShards > 1024 || assessmentShard < 0 || assessmentShard >= assessmentShards {
+		return auditPlan{}, errors.New("assessment shard must be between zero and assessment-shards minus one, with 1 to 1024 total shards")
 	}
 	if strings.TrimSpace(plan.GoRepository) == "" || !reconciliationCommitID(plan.Head) || !reconciliationCommitID(plan.OldHead) {
 		return auditPlan{}, errors.New("audit-plan requires full Go source commits and a repository")
@@ -225,20 +292,24 @@ func makeAuditPlan(catalog symbolcatalog.Catalog, changes goChangesReport, api g
 	}
 	plan.RecentCommits = commits
 	plan.Items = append(plan.Items, behaviorItems...)
-	index := 0
 	for _, mapping := range flattenMappings(catalog) {
 		if mapping.Unreviewed {
+			continue
+		}
+		plan.AssessmentTotal++
+		identity := assessmentIdentityForMapping(mapping)
+		if identity.shard(assessmentShards) != assessmentShard {
 			continue
 		}
 		source, ok := assemblySources[mapping.Assembly]
 		if !ok || mapping.unavailable || catalog.Dotnet == nil || !declarationIncludesNamespace(mapping.Namespace, catalog.Dotnet.Selection.Namespaces) {
 			source = baseline
 		}
+		plan.AssessmentCount++
 		plan.Items = append(plan.Items, auditItem{
-			ID: "assessment:" + strconv.Itoa(index), Kind: "assessment", Subject: mapping.Namespace + "." + mapping.Dotnet,
-			Dotnet: &source,
+			ID: identity.id(), Kind: "assessment", Subject: identity.subject(),
+			Dotnet: &source, AssessmentIdentity: &identity,
 		})
-		index++
 	}
 	for _, name := range slices.Sorted(maps.Keys(catalog.GoOnly)) {
 		plan.Items = append(plan.Items, auditItem{ID: "go-only:" + name, Kind: "go-only", Subject: name})
@@ -309,10 +380,16 @@ func checkAudit(out io.Writer, planFile, planHash, resultsFile string) error {
 	if err := decodeAuditJSON(data, &plan); err != nil {
 		return fmt.Errorf("%s: %w", planFile, err)
 	}
-	if plan.Version != 1 {
+	if plan.Version != 3 {
 		return fmt.Errorf("unsupported audit plan schema %d", plan.Version)
 	}
+	if plan.AssessmentShards < 1 || plan.AssessmentShards > 1024 ||
+		plan.AssessmentShard < 0 || plan.AssessmentShard >= plan.AssessmentShards ||
+		plan.AssessmentTotal < 0 || plan.AssessmentCount < 0 || plan.AssessmentCount > plan.AssessmentTotal {
+		return errors.New("invalid assessment shard metadata")
+	}
 	expectedItems := make(map[string]auditItem)
+	assessmentCount := 0
 	for _, item := range plan.Items {
 		if _, exists := expectedItems[item.ID]; exists || item.ID == "" || item.Subject == "" {
 			return fmt.Errorf("invalid or duplicate planned item %q", item.ID)
@@ -322,7 +399,20 @@ func checkAudit(out io.Writer, planFile, planHash, resultsFile string) error {
 		default:
 			return fmt.Errorf("unknown audit kind %q", item.Kind)
 		}
+		if item.Kind == "assessment" {
+			identity := item.AssessmentIdentity
+			if identity == nil || !identity.valid() || item.ID != identity.id() ||
+				item.Subject != identity.subject() || identity.shard(plan.AssessmentShards) != plan.AssessmentShard {
+				return fmt.Errorf("assessment item %q is outside the declared shard", item.ID)
+			}
+			assessmentCount++
+		} else if item.AssessmentIdentity != nil {
+			return fmt.Errorf("non-assessment item %q has an assessment identity", item.ID)
+		}
 		expectedItems[item.ID] = item
+	}
+	if assessmentCount != plan.AssessmentCount {
+		return fmt.Errorf("audit plan has %d assessment items; shard metadata requires %d", assessmentCount, plan.AssessmentCount)
 	}
 	results, err := os.ReadFile(resultsFile)
 	if err != nil {

@@ -22,7 +22,6 @@ import (
 	"github.com/microsoft/agent-framework-go/agent/harness/toolautocall"
 	"github.com/microsoft/agent-framework-go/format"
 	"github.com/microsoft/agent-framework-go/format/jsonformat"
-	"github.com/microsoft/agent-framework-go/internal/agentopts"
 	"github.com/microsoft/agent-framework-go/internal/modelcall"
 	"github.com/microsoft/agent-framework-go/internal/telemetry"
 	"github.com/microsoft/agent-framework-go/message"
@@ -50,7 +49,8 @@ func NewAgent(oclient openai.Client, config AgentConfig) *agent.Agent {
 // NewResponsesAgent creates an agent backed by the OpenAI Responses API.
 // Streaming a background response starts after the event identified by the
 // continuation token, or without an offset if the token has no event position.
-// Polling tokens carry only the response ID.
+// Polling tokens have no event position. Both kinds of token retain the history
+// owner when it differs from the response ID, without storing messages.
 func NewResponsesAgent(oclient openai.Client, config AgentConfig) *agent.Agent {
 	c := &responsesClient{
 		client: oclient,
@@ -63,7 +63,6 @@ func NewResponsesAgent(oclient openai.Client, config AgentConfig) *agent.Agent {
 	if config.ToolAutoCall != nil {
 		autoCall = *config.ToolAutoCall
 	}
-	providerMiddlewares := []agent.Middleware{toolautocall.New(autoCall)}
 	return agent.New(
 		agent.ProviderConfig{
 			ProviderName: cmp.Or(config.ProviderName, "openai"),
@@ -74,9 +73,9 @@ func NewResponsesAgent(oclient openai.Client, config AgentConfig) *agent.Agent {
 				params, _ := agent.GetOption(options, ResponsesNewParams)
 				return cmp.Or(params.Model, config.Model)
 			}),
-			Middlewares: providerMiddlewares,
-			Format:      c.formatOf,
-			Unmarshal:   c.unmarshal,
+			RunLoop:   toolautocall.New(autoCall),
+			Format:    c.formatOf,
+			Unmarshal: c.unmarshal,
 		}, config.Config,
 	)
 }
@@ -98,9 +97,10 @@ func (o responsesIncludeReasoningEncryptedContentOpt) MAFValue() any {
 	return bool(o)
 }
 
-// ResponsesNewParams supplies parameters when creating an OpenAI response.
-// Retrieval uses the existing response's storage and conversation metadata,
-// not the parameters for a new response.
+// ResponsesNewParams returns an agent option that supplies custom parameters
+// for creating an OpenAI response. This option does not apply to requests
+// that poll or reconnect to an existing response.
+//
 // Raw instructions precede instructions supplied through [agent.WithInstructions].
 func ResponsesNewParams(params responses.ResponseNewParams) agent.Option {
 	return responsesNewParamsOpt(params)
@@ -146,12 +146,14 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 			}
 			var ct continuationToken
 			if err := json.Unmarshal([]byte(token), &ct); err != nil || strings.TrimSpace(ct.ResponseID) == "" {
-				yield(nil, errors.New("openaiprovider: invalid Responses continuation token: expected a nonblank response ID and an optional integer sequence number"))
+				yield(nil, errors.New("openaiprovider: invalid Responses continuation token: expected a nonblank response ID, an optional integer sequence number, and an optional string history ID"))
 				return
 			}
 			request.resumeID = ct.ResponseID
-			request.storeDisabled = a.config.DisableStoreOutput
-			historyID := request.resumeHistory(options)
+			if ct.HistoryID != nil {
+				request.conversationID = *ct.HistoryID
+				request.storeDisabled = *ct.HistoryID == ""
+			}
 			if stream {
 				var params responses.ResponseGetParams
 				if ct.SequenceNumber != nil {
@@ -159,7 +161,7 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 				}
 				// GetStreaming sets stream in the body; Responses retrieval takes it in the query.
 				events := a.client.Responses.GetStreaming(ctx, ct.ResponseID, params, option.WithQuery("stream", "true"), telemetryOption)
-				request.readStream(ctx, events, true, historyID, yield)
+				request.readStream(ctx, events, true, request.historyID(ct.ResponseID), yield)
 				return
 			}
 			resp, err = a.client.Responses.Get(ctx, ct.ResponseID, responses.ResponseGetParams{}, telemetryOption)
@@ -186,7 +188,7 @@ func (a *responsesClient) run(ctx context.Context, messages []*message.Message, 
 			yield(nil, err)
 			return
 		}
-		responsesProcessResponse(resp, request.recordResponse(ctx, resp), yield)
+		request.processResponse(ctx, resp, yield)
 	}
 }
 
@@ -196,27 +198,8 @@ type responsesRequest struct {
 	storeDisabled  bool
 }
 
-// A resumed stream may start with a delta before it reports storage metadata.
-// Use an existing conversation or previously observed response-backed history,
-// never a new conversation target taken from the checkpoint.
-func (r *responsesRequest) resumeHistory(options []agent.Option) *string {
-	id := responsesServiceID(options)
-	if id != "" {
-		r.storeDisabled = false
-		if strings.HasPrefix(id, "conv_") {
-			r.conversationID = id
-		}
-	}
-	for _, opt := range slices.Backward(options) {
-		if h, ok := opt.(agentopts.ContinuationHistory); ok && h.ResponseID == r.resumeID {
-			r.storeDisabled = h.ConversationID == nil
-			if h.ConversationID != nil && (*h.ConversationID == r.resumeID || *h.ConversationID == r.conversationID && r.conversationID != "") {
-				return h.ConversationID
-			}
-			return nil
-		}
-	}
-	if id == r.resumeID || r.conversationID != "" {
+func (r *responsesRequest) historyID(responseID string) *string {
+	if id := cmp.Or(r.conversationID, responseID); !r.storeDisabled && id != "" {
 		return &id
 	}
 	return nil
@@ -224,29 +207,39 @@ func (r *responsesRequest) resumeHistory(options []agent.Option) *string {
 
 func (r *responsesRequest) recordResponse(ctx context.Context, resp *responses.Response) *string {
 	modelcall.RecordResponse(ctx, resp.Model, resp.ID)
-	if r.resumeID != "" && resp.Conversation.ID != "" {
-		// A GET reports the original response's history, not a new request's settings.
+	if r.resumeID != "" {
+		// Missing metadata leaves the token's hint intact; an explicit null clears the conversation.
+		switch {
+		case resp.Conversation.ID != "":
+			r.conversationID = resp.Conversation.ID
+			r.storeDisabled = false
+		case resp.JSON.Conversation.Raw() == "null":
+			r.conversationID = ""
+		}
+	} else if r.conversationID == "" {
 		r.conversationID = resp.Conversation.ID
-		r.storeDisabled = false
 	}
 	if store := resp.JSON.ExtraFields["store"].Raw(); store == "false" {
 		r.storeDisabled = true
 	} else if store == "true" && r.resumeID != "" {
 		r.storeDisabled = false
 	}
-	if !r.storeDisabled {
-		if id := cmp.Or(r.conversationID, resp.Conversation.ID, resp.ID); id != "" {
-			return &id
-		}
-	}
-	return nil
+	return r.historyID(resp.ID)
 }
 
 func (r *responsesRequest) readStream(ctx context.Context, events *ssestream.Stream[responses.ResponseStreamEventUnion], background bool, historyID *string, yield func(*agent.ResponseUpdate, error) bool) {
 	defer func() { _ = events.Close() }()
 	state := responsesStreamState{responseID: r.resumeID, conversationID: historyID}
+	reportedServiceHistory := false
 	for events.Next() {
-		if !yield(r.streamUpdate(ctx, &state, events.Current(), background), nil) {
+		update := r.streamUpdate(ctx, &state, events.Current(), background)
+		hasServiceHistory := update.ConversationID != nil
+		if r.resumeID != "" && reportedServiceHistory && !hasServiceHistory {
+			// An omitted ID would retain the hint from an earlier delta despite store=false.
+			update.ConversationID = new("")
+		}
+		reportedServiceHistory = hasServiceHistory
+		if !yield(update, nil) {
 			return
 		}
 	}
@@ -422,22 +415,13 @@ func responsesBuildCompletionParams(config AgentConfig, messages []*message.Mess
 			}
 		case *hostedtool.CodeInterpreter:
 			var variant responses.ToolCodeInterpreterParam
-			hosted := make([]string, 0, len(tl.Inputs))
+			container := &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{}
 			for _, input := range tl.Inputs {
 				if hf, ok := input.(*message.HostedFileContent); ok {
-					hosted = append(hosted, hf.FileID)
+					container.FileIDs = append(container.FileIDs, hf.FileID)
 				}
 			}
-			if len(hosted) == 1 {
-				variant.Container.OfString = openai.String(hosted[0])
-			} else if len(hosted) > 1 {
-				variant.Container.OfCodeInterpreterToolAuto = &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{
-					FileIDs: hosted,
-				}
-			} else {
-				// Default to auto container when no files are specified
-				variant.Container.OfCodeInterpreterToolAuto = &responses.ToolCodeInterpreterContainerCodeInterpreterContainerAutoParam{}
-			}
+			variant.Container.OfCodeInterpreterToolAuto = container
 			params.Tools = append(params.Tools, responses.ToolUnionParam{
 				OfCodeInterpreter: &variant,
 			})
@@ -1066,8 +1050,9 @@ func schemaToMap(schema any) (map[string]any, error) {
 	return schemaMap, nil
 }
 
-func responsesProcessResponse(resp *responses.Response, conversationID *string, yield func(*agent.ResponseUpdate, error) bool) {
-	contToken := createContinuationToken(resp.ID, nil, resp.Status, resp.Background)
+func (r *responsesRequest) processResponse(ctx context.Context, resp *responses.Response, yield func(*agent.ResponseUpdate, error) bool) {
+	conversationID := r.recordResponse(ctx, resp)
+	contToken := createContinuationToken(resp.ID, nil, conversationID, resp.Status, resp.Background || r.resumeID != "")
 
 	// The Responses API reports status "completed" even for turns that only
 	// emitted function calls, so synthesize the tool_calls finish reason when
@@ -1622,7 +1607,7 @@ func (r *responsesRequest) streamUpdate(ctx context.Context, state *responsesStr
 	if background && update.JSON.SequenceNumber.Valid() {
 		sequenceNumber = new(update.SequenceNumber)
 	}
-	u.ContinuationToken = createContinuationToken(u.ResponseID, sequenceNumber, state.status, background)
+	u.ContinuationToken = createContinuationToken(u.ResponseID, sequenceNumber, state.conversationID, state.status, background)
 	if r.resumeID == "" {
 		state.responseID = cmp.Or(state.responseID, u.ResponseID)
 		u.ResponseID = cmp.Or(u.ResponseID, state.responseID)
@@ -1950,7 +1935,7 @@ func responsesPopulateAdditionalProperties(resp *responses.Response) map[string]
 	return props
 }
 
-func createContinuationToken(responseID string, sequenceNumber *int64, status responses.ResponseStatus, isBackground bool) string {
+func createContinuationToken(responseID string, sequenceNumber *int64, historyID *string, status responses.ResponseStatus, isBackground bool) string {
 	// A resumed stream can start with a positioned delta before it reports its status.
 	pending := status == responses.ResponseStatusQueued || status == responses.ResponseStatusInProgress || status == "" && sequenceNumber != nil
 	if !isBackground || !pending || strings.TrimSpace(responseID) == "" {
@@ -1960,6 +1945,12 @@ func createContinuationToken(responseID string, sequenceNumber *int64, status re
 		ResponseID:     responseID,
 		SequenceNumber: sequenceNumber,
 	}
+	switch {
+	case historyID == nil:
+		ct.HistoryID = new("")
+	case *historyID != responseID:
+		ct.HistoryID = historyID
+	}
 	data, _ := json.Marshal(ct)
 	return string(data)
 }
@@ -1967,4 +1958,6 @@ func createContinuationToken(responseID string, sequenceNumber *int64, status re
 type continuationToken struct {
 	ResponseID     string `json:"response_id"`
 	SequenceNumber *int64 `json:"sequence_number,omitempty"`
+	// Omitted for response-backed history, empty for local history, otherwise the conversation ID.
+	HistoryID *string `json:"history_id,omitempty"`
 }

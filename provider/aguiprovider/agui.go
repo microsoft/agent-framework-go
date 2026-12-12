@@ -81,11 +81,10 @@ func NewAgent(aclient *aguiSSEClient.Client, config AgentConfig) *agent.Agent {
 	if config.ToolAutoCall != nil {
 		autoCall = *config.ToolAutoCall
 	}
-	providerMiddlewares := []agent.Middleware{toolautocall.New(autoCall)}
 	return agent.New(agent.ProviderConfig{
 		ProviderName: "agui",
 		Run:          p.run,
-		Middlewares:  providerMiddlewares,
+		RunLoop:      toolautocall.New(autoCall),
 		CreateSession: func(_ context.Context, session *agent.Session, opts ...agent.Option) error {
 			if id, ok := agent.GetOption(opts, WithThreadID); ok {
 				session.Set(threadIDStateKey, id)
