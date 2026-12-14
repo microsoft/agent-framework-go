@@ -12,12 +12,12 @@ require (
 	github.com/coder/websocket v1.8.16
 	github.com/github/copilot-sdk/go v1.0.35
 	github.com/gofrs/flock v0.13.2
-	github.com/google/jsonschema-go v0.4.3
+	github.com/google/jsonschema-go v0.4.4
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/neo4j/neo4j-go-driver/v5 v5.28.7
 	github.com/openai/openai-go/v3 v3.111.0
-	github.com/qdrant/go-client v1.20.3
+	github.com/qdrant/go-client v1.20.4
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
@@ -25,7 +25,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	golang.org/x/sync v0.25.0
-	google.golang.org/genai v1.80.0
+	google.golang.org/genai v1.82.0
 )
 
 require (
