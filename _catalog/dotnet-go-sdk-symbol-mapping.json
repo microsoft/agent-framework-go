@@ -9521,7 +9521,7 @@
               "agent/skills/fsskills.Source.Skills"
             ],
             "status": "adapted",
-            "note": "Discovers skills from configured fs.FS roots and returns a slice/error. This C# override does not use its source-context parameter; Go takes context.Context for cancellation."
+            "note": "Discovers skills from configured fs.FS roots and returns a slice/error. This C# override does not use its source-context parameter; Go takes context.Context for cancellation. Go folds more-indented continuation lines after an unquoted inline frontmatter value into one value, while .NET returns only the first-line value for plain scalars and folds only block scalars."
           }
         },
         "constructors": {
@@ -9897,14 +9897,16 @@
             "go_symbols": [
               "agent/harness/agentmode.Provider.SetMode"
             ],
-            "status": "mapped"
+            "status": "mapped",
+            "note": "Go SetMode is synchronous and returns an error for an unknown mode, a nil session, or restored mode state that cannot be decoded, rather than treating unreadable state as missing."
           },
           "SetModeAsync(AgentSession, string, bool, CancellationToken) -> Task": {
             "go": "provider.SetMode(session, \"plan\", true)",
             "go_symbols": [
               "agent/harness/agentmode.Provider.SetMode"
             ],
-            "status": "mapped"
+            "status": "mapped",
+            "note": "Go SetMode is synchronous and returns an error for an unknown mode, a nil session, or restored mode state that cannot be decoded, rather than treating unreadable state as missing."
           }
         },
         "constructors": {
@@ -18303,7 +18305,7 @@
               "provider/a2aprovider.IsolationKeyScopedTaskStoreConfig"
             ],
             "status": "partial",
-            "note": "Configuration supplies a context-based resolver and inverse strict-mode flag; a nil inner store panics. Go treats an empty resolved key as unavailable, while .NET accepts an empty string as present and treats only null as unavailable."
+            "note": "Configuration supplies a context-based resolver and inverse strict-mode flag; a nil inner store panics. Go treats an empty or whitespace-only resolved key as unavailable, while .NET accepts an empty or whitespace string as present and treats only null as unavailable."
           }
         }
       }
