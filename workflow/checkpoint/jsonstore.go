@@ -187,8 +187,8 @@ func (s *FileSystemJSONStore) loadIndex() error {
 	// The index is an append-only JSONL file with one synced append per entry.
 	// A crash mid-append can leave a torn final record, and a record whose
 	// terminating newline was lost would fuse with the next append. Both are
-	// repaired here so the store stays usable; a malformed record in the
-	// middle of the file is still reported as corruption.
+	// repaired here so the store stays usable; a malformed or invalid record is
+	// still reported as corruption, which leaves the file untouched.
 	//
 	// Records are read one at a time rather than reading the whole file into a
 	// buffer: the decoded index and its deduplication map already scale with
@@ -205,15 +205,26 @@ func (s *FileSystemJSONStore) loadIndex() error {
 			}
 			offset += int64(len(line))
 		case errors.Is(readErr, io.EOF) && len(line) > 0:
-			// The final record has no terminating newline. Accept it when it
-			// still forms a valid entry and terminate it; otherwise it is torn
-			// and is dropped so subsequent appends remain parseable.
-			if len(bytes.TrimSpace(line)) > 0 && s.decodeIndexLine(line) == nil {
+			// The final record has no terminating newline. A complete entry only
+			// lost its terminator and is kept; a record that stops in the middle
+			// of a JSON value was torn by a crash and is dropped so subsequent
+			// appends remain parseable. A record that is complete JSON but fails
+			// validation is corruption rather than a torn append, so the file is
+			// left untouched and the error is reported instead.
+			if len(bytes.TrimSpace(line)) == 0 {
+				if terr := s.indexFile.Truncate(offset); terr != nil {
+					return fmt.Errorf("jsonstore: repair torn index record: %w", terr)
+				}
+			} else if err := s.decodeIndexLine(line); err == nil {
 				if _, werr := s.indexFile.WriteAt([]byte{'\n'}, offset+int64(len(line))); werr != nil {
 					return fmt.Errorf("jsonstore: repair unterminated index record: %w", werr)
 				}
-			} else if terr := s.indexFile.Truncate(offset); terr != nil {
-				return fmt.Errorf("jsonstore: repair torn index record: %w", terr)
+			} else if isIncompleteIndexRecord(line) {
+				if terr := s.indexFile.Truncate(offset); terr != nil {
+					return fmt.Errorf("jsonstore: repair torn index record: %w", terr)
+				}
+			} else {
+				return err
 			}
 			if err := s.indexFile.Sync(); err != nil {
 				return fmt.Errorf("jsonstore: sync repaired index: %w", err)
@@ -232,6 +243,14 @@ func (s *FileSystemJSONStore) loadIndex() error {
 			return fmt.Errorf("jsonstore: load index: %w", readErr)
 		}
 	}
+}
+
+// isIncompleteIndexRecord reports whether line ends in the middle of a JSON
+// value, which is what an append torn by a crash looks like. Complete JSON that
+// merely fails validation is not a torn append and must never be dropped.
+func isIncompleteIndexRecord(line []byte) bool {
+	var entry indexEntry
+	return errors.Is(json.NewDecoder(bytes.NewReader(line)).Decode(&entry), io.ErrUnexpectedEOF)
 }
 
 // decodeIndexLine decodes and records one JSONL index record. Blank lines are

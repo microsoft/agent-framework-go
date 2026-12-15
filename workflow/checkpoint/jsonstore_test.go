@@ -685,6 +685,31 @@ func TestFileSystemJSONStore_RepairsMissingTrailingNewline(t *testing.T) {
 	}
 }
 
+func TestFileSystemJSONStore_RejectsInvalidUnterminatedFinalRecord(t *testing.T) {
+	dir := t.TempDir()
+	store := newFileSystemJSONStore(t, dir)
+	ctx := context.Background()
+	const sessionID = "session-invalid-tail"
+	if _, err := store.CreateCheckpoint(ctx, sessionID, json.RawMessage(`{"step":1}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A complete record, only missing its newline, whose metadata is invalid: an
+	// empty checkpoint ID. It is not a torn append, so it must not be truncated.
+	appendToIndexFile(t, dir, `{"checkpointInfo":{"sessionId":"`+sessionID+`","checkpointId":""},"fileName":"invalid.json"}`)
+	before := readIndexFile(t, dir)
+
+	if _, err := checkpoint.NewFileSystemJSONStore(dir); err == nil {
+		t.Fatal("expected an error for a complete but invalid final index record")
+	}
+	if after := readIndexFile(t, dir); after != before {
+		t.Fatalf("index file was modified: before %q, after %q", before, after)
+	}
+}
+
 func TestFileSystemJSONStore_SkipsBlankIndexLines(t *testing.T) {
 	dir := t.TempDir()
 	store := newFileSystemJSONStore(t, dir)
