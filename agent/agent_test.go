@@ -1656,6 +1656,56 @@ func TestAgent_MessageInjectionRunsInsideProviderLoop(t *testing.T) {
 	}
 }
 
+func TestAgent_NamedAgentPreservesAuthorOnToolLoopResendAndReplay(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, perCall := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/perCall=%t", stream, perCall), func(t *testing.T) {
+				fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+					return "found", nil
+				})
+				var sentAuthors [][]string
+				a := agent.New(agent.ProviderConfig{
+					RunLoop: toolautocall.New(toolautocall.Config{}),
+					Run: func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+						return func(yield func(*agent.ResponseUpdate, error) bool) {
+							var authors []string
+							for _, msg := range messages {
+								for _, content := range msg.Contents {
+									if call, ok := content.(*message.FunctionCallContent); ok && call.CallID == "call-1" {
+										authors = append(authors, msg.AuthorName)
+									}
+								}
+							}
+							sentAuthors = append(sentAuthors, authors)
+							if len(sentAuthors) == 1 {
+								yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
+									&message.FunctionCallContent{CallID: "call-1", Name: "lookup", Arguments: `{}`},
+								}}, nil)
+								return
+							}
+							yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "done"}}}, nil)
+						}
+					},
+				}, agent.Config{
+					Name:                                    "helper",
+					Tools:                                   []tool.Tool{fn},
+					RequirePerServiceCallHistoryPersistence: perCall,
+				})
+				session := &agent.Session{}
+				for _, input := range []string{"start", "next"} {
+					if _, err := a.RunText(t.Context(), input, agent.Stream(stream), agent.WithSession(session)).Collect(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := [][]string{nil, {"helper"}, {"helper"}}
+				if !slices.EqualFunc(sentAuthors, want, slices.Equal[[]string]) {
+					t.Fatalf("tool-call authors by provider call = %q, want %q", sentAuthors, want)
+				}
+			})
+		}
+	}
+}
+
 func TestAgent_PerServiceCallHistory_FunctionLoop(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, withSession := range []bool{false, true} {

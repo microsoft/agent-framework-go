@@ -188,6 +188,9 @@ func New(prov ProviderConfig, cfg Config) *Agent {
 	if a.perServiceCallHistoryPersistence {
 		a.middleware.provider = append(a.middleware.provider, a.persistServiceCallHistory)
 	}
+	if a.name != "" {
+		a.middleware.provider = append(a.middleware.provider, a.attributeAuthor)
+	}
 	for _, m := range cfg.Middlewares {
 		if m != nil {
 			a.middleware.add(m.Hooks())
@@ -453,6 +456,22 @@ func (a *Agent) updateSessionConversationID(ctx context.Context, session *Sessio
 		session.SetServiceID(*conversationID)
 	}
 	return nil
+}
+
+// attributeAuthor stamps the agent name as each service response arrives, so
+// messages resent inside a tool loop match the named messages replayed from
+// history on later turns and keep provider prompt-cache prefixes stable.
+func (a *Agent) attributeAuthor(next RunFunc, ctx context.Context, messages []*message.Message, options ...Option) iter.Seq2[*ResponseUpdate, error] {
+	return func(yield func(*ResponseUpdate, error) bool) {
+		for update, err := range next(ctx, messages, options...) {
+			if update != nil && update.AuthorName == "" {
+				update.AuthorName = a.name
+			}
+			if !yield(update, err) {
+				return
+			}
+		}
+	}
 }
 
 func (a *Agent) setAuthor(update *ResponseUpdate) {
