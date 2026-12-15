@@ -1656,6 +1656,40 @@ func TestAgent_MessageInjectionRunsInsideProviderLoop(t *testing.T) {
 	}
 }
 
+func TestAgent_NamedAgentStampsAuthorBeforeToolLoopResend(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+				return "found", nil
+			})
+			var calls int
+			var resent string
+			a := agent.New(agent.ProviderConfig{
+				RunLoop: toolautocall.New(toolautocall.Config{}),
+				Run: func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+					return func(yield func(*agent.ResponseUpdate, error) bool) {
+						calls++
+						if calls == 2 {
+							resent = messages[len(messages)-2].AuthorName
+							yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "done"}}}, nil)
+							return
+						}
+						yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{
+							&message.FunctionCallContent{CallID: "call-1", Name: "lookup", Arguments: `{}`},
+						}}, nil)
+					}
+				},
+			}, agent.Config{Name: "helper", Tools: []tool.Tool{fn}})
+			if _, err := a.RunText(t.Context(), "start", agent.Stream(stream)).Collect(); err != nil {
+				t.Fatal(err)
+			}
+			if resent != "helper" {
+				t.Fatalf("resent tool-call author = %q, want %q", resent, "helper")
+			}
+		})
+	}
+}
+
 func TestAgent_PerServiceCallHistory_FunctionLoop(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, withSession := range []bool{false, true} {
