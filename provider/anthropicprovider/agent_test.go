@@ -2186,6 +2186,31 @@ func TestToolResultErrorSendsErrorText(t *testing.T) {
 	}
 }
 
+// A failed call's Result is built by toolautocall and already honors
+// IncludeDetailedErrors, so it must be sent instead of the raw error.
+func TestToolResultErrorWithResultSendsResult(t *testing.T) {
+	body := runWithToolResult(t, &message.FunctionResultContent{
+		CallID: "toolu_err",
+		Result: "Error: Function failed.",
+		Error:  fmt.Errorf("db password=hunter2 rejected"),
+	})
+
+	block := findToolResultBlock(t, body, "toolu_err")
+	if block == nil {
+		t.Fatal("tool_result block for toolu_err not found in request")
+	}
+	if isErr, _ := block["is_error"].(bool); !isErr {
+		t.Errorf("tool_result is_error = %#v, want true", block["is_error"])
+	}
+	content, _ := json.Marshal(block["content"])
+	if !strings.Contains(string(content), "Error: Function failed.") {
+		t.Errorf("tool_result content = %s, want the function result", content)
+	}
+	if strings.Contains(string(content), "hunter2") {
+		t.Errorf("tool_result content = %s, leaked the raw error", content)
+	}
+}
+
 func TestToolResultSuccessSendsResult(t *testing.T) {
 	body := runWithToolResult(t, &message.FunctionResultContent{
 		CallID: "toolu_ok",
