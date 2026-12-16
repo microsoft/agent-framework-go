@@ -69,6 +69,7 @@ type MemoryProviderConfig struct {
 // MemoryProvider backs an [agent.ContextProvider] with Foundry memory stores.
 type MemoryProvider struct {
 	client          *azaiprojects.MemoryStoresClient
+	endpoint        string
 	memoryStoreName string
 	scopeFunc       func(*agent.Session) string
 	config          MemoryProviderConfig
@@ -97,10 +98,10 @@ func NewMemoryProvider(endpoint string, credential azcore.TokenCredential, memor
 	if err != nil {
 		panic("failed to create Microsoft Foundry Projects client: " + err.Error())
 	}
-	return newMemoryProvider(client.NewMemoryStoresClient(), memoryStoreName, scope, config)
+	return newMemoryProvider(client.NewMemoryStoresClient(), endpoint, memoryStoreName, scope, config)
 }
 
-func newMemoryProvider(client *azaiprojects.MemoryStoresClient, memoryStoreName string, scope func(*agent.Session) string, config MemoryProviderConfig) *MemoryProvider {
+func newMemoryProvider(client *azaiprojects.MemoryStoresClient, endpoint, memoryStoreName string, scope func(*agent.Session) string, config MemoryProviderConfig) *MemoryProvider {
 	if client == nil {
 		panic("memory stores client is required")
 	}
@@ -128,6 +129,7 @@ func newMemoryProvider(client *azaiprojects.MemoryStoresClient, memoryStoreName 
 	}
 	p := &MemoryProvider{
 		client:          client,
+		endpoint:        strings.TrimRight(strings.TrimSpace(endpoint), "/"),
 		memoryStoreName: memoryStoreName,
 		scopeFunc:       scope,
 		config:          config,
@@ -191,17 +193,21 @@ func (p *MemoryProvider) Invoked(ctx context.Context, invoked agent.InvokedConte
 // so a blank scope is treated as a configuration error and panics, matching the contract
 // documented on [NewMemoryProvider]. A store that holds no memories for the scope responds
 // with HTTP 404, which is treated as success. Any other error is returned to the caller.
+// On success the session's cached static memories for the scope are discarded, so the
+// next run fetches them again instead of injecting deleted memories.
 func (p *MemoryProvider) EnsureStoredMemoriesDeleted(ctx context.Context, session *agent.Session) error {
 	scope := p.scope(session)
 	telemetry.MarkUsed(telemetry.FeatureFoundryMemory)
 	if _, err := p.client.DeleteScope(ctx, p.memoryStoreName, scope, nil); err != nil {
 		if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok && respErr.StatusCode == http.StatusNotFound {
+			p.clearStaticMemories(session, scope)
 			p.log(ctx, slog.LevelInfo, "foundrymemory: no stored memories to delete", "memory_store", p.memoryStoreName)
 			return nil
 		}
 		p.log(ctx, slog.LevelError, "foundrymemory: failed to delete stored memories", "memory_store", p.memoryStoreName, "error", err)
 		return err
 	}
+	p.clearStaticMemories(session, scope)
 	p.log(ctx, slog.LevelInfo, "foundrymemory: deleted stored memories", "memory_store", p.memoryStoreName)
 	return nil
 }
@@ -214,7 +220,10 @@ func (p *MemoryProvider) provide(ctx context.Context, invoking agent.InvokingCon
 	// Static (e.g. user-profile) memories are fetched once per session with an
 	// item-less search and prepended to the contextual memories on every turn,
 	// matching the Python provider.
-	staticMemories := p.staticMemories(ctx, session, scope)
+	staticMemories, err := p.staticMemories(ctx, session, scope)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	var contextual []string
 	if items := searchMemoryItems(invoking.Messages); len(items) > 0 {
@@ -257,10 +266,11 @@ func (p *MemoryProvider) provide(ctx context.Context, invoking agent.InvokingCon
 // staticMemories returns the scope's static (item-less) memories, fetching them
 // once per session and caching them on the session for reuse on later turns.
 // Without a session there is nowhere to cache, so it returns nothing rather
-// than issuing an item-less search on every turn.
-func (p *MemoryProvider) staticMemories(ctx context.Context, session *agent.Session, scope string) []string {
+// than issuing an item-less search on every turn. A caller cancellation is
+// returned without touching session state; any other failure is cached.
+func (p *MemoryProvider) staticMemories(ctx context.Context, session *agent.Session, scope string) ([]string, error) {
 	if session == nil {
-		return nil
+		return nil, nil
 	}
 	// Key the cache by store and scope so a session shared across providers, or
 	// a scope callback whose result changes between turns, does not reuse the
@@ -271,30 +281,44 @@ func (p *MemoryProvider) staticMemories(ctx context.Context, session *agent.Sess
 	if ok, _ := session.Get(initKey, &initialized); ok && initialized {
 		var cached []string
 		_, _ = session.Get(memKey, &cached)
-		return cached
+		return cached, nil
 	}
 	result, err := p.client.SearchMemories(ctx, p.memoryStoreName, scope, &azaiprojects.MemoryStoresClientSearchMemoriesOptions{
 		Options: &azaiprojects.MemorySearchResultOptions{MaxMemories: p.config.MaxMemories},
 	})
 	if err != nil {
+		if isCallerCancellation(ctx, err) {
+			return nil, ctx.Err()
+		}
 		// Match the Python provider's one-shot semantics: cache an empty list
 		// and mark the session initialized even on failure, so a failing store
 		// is not re-queried on every subsequent turn.
 		p.log(ctx, slog.LevelError, "foundrymemory: failed to search static memories", "memory_store", p.memoryStoreName, "error", err)
 		session.Set(memKey, []string{})
 		session.Set(initKey, true)
-		return nil
+		return nil, nil
 	}
 	static := memoryContents(result.Memories)
 	session.Set(memKey, static)
 	session.Set(initKey, true)
-	return static
+	return static, nil
 }
 
-// staticStateKey qualifies a static-memory session-state key with the store and
-// scope so cached state is not shared across providers or scopes on one session.
+// clearStaticMemories discards the session's cached static memories for scope.
+func (p *MemoryProvider) clearStaticMemories(session *agent.Session, scope string) {
+	if session == nil {
+		return
+	}
+	session.Delete(p.staticStateKey(memoryStaticInitStateKey, scope))
+	session.Delete(p.staticStateKey(memoryStaticMemoriesStateKey, scope))
+}
+
+// staticStateKey qualifies a static-memory session-state key with the project
+// endpoint, store and scope. Store names are only unique within a Foundry
+// project, so cached state is not shared across projects, providers or scopes
+// on one session.
 func (p *MemoryProvider) staticStateKey(prefix, scope string) string {
-	return prefix + ":" + p.memoryStoreName + ":" + scope
+	return prefix + ":" + p.endpoint + ":" + p.memoryStoreName + ":" + scope
 }
 
 func (p *MemoryProvider) store(ctx context.Context, invoked agent.InvokedContext) error {

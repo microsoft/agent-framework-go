@@ -743,3 +743,124 @@ func TestMemoryProviderEnsureStoredMemoriesDeletedPanicsWhenScopeIsEmpty(t *test
 }
 
 func validScope(*agent.Session) string { return "user-456" }
+
+// Deleting a scope's stored memories must also drop the session's cached static
+// memories, so the next turn does not inject a profile that no longer exists.
+func TestMemoryProviderEnsureStoredMemoriesDeletedClearsStaticCache(t *testing.T) {
+	for _, deleteStatus := range []int{http.StatusOK, http.StatusNotFound} {
+		t.Run(http.StatusText(deleteStatus), func(t *testing.T) {
+			deleted := false
+			transport := &recordingTransport{}
+			transport.handle = func(req *http.Request, _ string) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, ":delete_scope") {
+					deleted = true
+					return jsonResponse(req, deleteStatus, `{"deleted_count":1}`), nil
+				}
+				if deleted {
+					return jsonResponse(req, http.StatusOK, `{"memories":[]}`), nil
+				}
+				return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"static profile","kind":"user_profile","memory_id":"mem_s","scope":"user-456","updated_at":1}}]}`), nil
+			}
+			provider := foundryprovider.NewMemoryProvider(validEndpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+				ClientOptions: azcore.ClientOptions{Transport: transport},
+				ContextPrompt: new("Memories:"),
+			})
+			session := &agent.Session{}
+			invoke := func() string {
+				t.Helper()
+				messages, _, err := provider.Invoking(t.Context(), agent.InvokingContext{
+					Messages: []*message.Message{message.NewText("hello")},
+					Options:  []agent.Option{agent.WithSession(session)},
+				})
+				if err != nil {
+					t.Fatalf("Invoking error = %v", err)
+				}
+				return messagesString(messages)
+			}
+
+			if ctx := invoke(); !strings.Contains(ctx, "static profile") {
+				t.Fatalf("context before delete = %q, want static profile", ctx)
+			}
+			if err := provider.EnsureStoredMemoriesDeleted(t.Context(), session); err != nil {
+				t.Fatalf("EnsureStoredMemoriesDeleted error = %v", err)
+			}
+			if ctx := invoke(); strings.Contains(ctx, "static profile") {
+				t.Fatalf("context after delete = %q, want deleted static profile not injected", ctx)
+			}
+		})
+	}
+}
+
+// A caller cancellation during the static search must surface the error and
+// leave the session uninitialized, so a later turn fetches the static profile.
+func TestMemoryProviderStaticSearchCallerCancellationNotCached(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	canceled := false
+	transport := &recordingTransport{}
+	transport.handle = func(req *http.Request, _ string) (*http.Response, error) {
+		if !canceled {
+			canceled = true
+			cancel()
+			return nil, context.Canceled
+		}
+		return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"static profile","kind":"user_profile","memory_id":"mem_s","scope":"user-456","updated_at":1}}]}`), nil
+	}
+	provider := foundryprovider.NewMemoryProvider(validEndpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+		ClientOptions: azcore.ClientOptions{Transport: transport},
+		ContextPrompt: new("Memories:"),
+	})
+	session := &agent.Session{}
+
+	// No contextual search items, so only the static search runs.
+	_, _, err := provider.Invoking(ctx, agent.InvokingContext{Options: []agent.Option{agent.WithSession(session)}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Invoking error = %v, want context.Canceled", err)
+	}
+
+	messages, _, err := provider.Invoking(t.Context(), agent.InvokingContext{Options: []agent.Option{agent.WithSession(session)}})
+	if err != nil {
+		t.Fatalf("Invoking error = %v", err)
+	}
+	if got := messagesString(messages); !strings.Contains(got, "static profile") {
+		t.Fatalf("context after cancellation = %q, want static profile fetched on the next turn", got)
+	}
+}
+
+// Store names are scoped to a Foundry project, so two providers sharing a
+// session, store name and scope but targeting different project endpoints must
+// not reuse each other's static memories.
+func TestMemoryProviderStaticCacheScopedByProjectEndpoint(t *testing.T) {
+	newProvider := func(endpoint, profile string) (*foundryprovider.MemoryProvider, *recordingTransport) {
+		transport := &recordingTransport{}
+		transport.handle = func(req *http.Request, _ string) (*http.Response, error) {
+			return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"`+profile+`","kind":"user_profile","memory_id":"mem_s","scope":"user-456","updated_at":1}}]}`), nil
+		}
+		return foundryprovider.NewMemoryProvider(endpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+			ClientOptions: azcore.ClientOptions{Transport: transport},
+			ContextPrompt: new("Memories:"),
+		}), transport
+	}
+	first, _ := newProvider("https://project-a.example.test", "profile from project a")
+	second, secondTransport := newProvider("https://project-b.example.test", "profile from project b")
+	session := &agent.Session{}
+
+	for _, tc := range []struct {
+		provider *foundryprovider.MemoryProvider
+		want     string
+	}{
+		{first, "profile from project a"},
+		{second, "profile from project b"},
+	} {
+		messages, _, err := tc.provider.Invoking(t.Context(), agent.InvokingContext{Options: []agent.Option{agent.WithSession(session)}})
+		if err != nil {
+			t.Fatalf("Invoking error = %v", err)
+		}
+		if got := messagesString(messages); !strings.Contains(got, tc.want) || strings.Count(got, "profile from") != 1 {
+			t.Fatalf("context = %q, want only %q", got, tc.want)
+		}
+	}
+	if n := len(secondTransport.Requests()); n != 1 {
+		t.Fatalf("second provider requests = %d, want 1 static search of its own project", n)
+	}
+}
