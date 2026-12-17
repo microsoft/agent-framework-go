@@ -17,7 +17,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/neo4j/neo4j-go-driver/v5 v5.28.7
 	github.com/openai/openai-go/v3 v3.111.0
-	github.com/qdrant/go-client v1.20.4
+	github.com/qdrant/go-client v1.20.5
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
