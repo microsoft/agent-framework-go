@@ -1049,6 +1049,105 @@ func (b *modelTestBody) Close() error {
 	return nil
 }
 
+func TestOtel_SensitiveData(t *testing.T) {
+	const chatToolCall = `{"id":"response-1","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}`
+	const chatDone = `{"id":"response-2","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"It is sunny."},"finish_reason":"stop"}]}`
+	for _, tc := range []struct {
+		name     string
+		env      string
+		explicit *bool
+		want     bool
+	}{
+		{name: "default off"},
+		{name: "explicit on", explicit: new(true), want: true},
+		{name: "environment on", env: "TRUE", want: true},
+		{name: "explicit off overrides environment", env: "true", explicit: new(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.env)
+			exporter := setupTracer(t)
+			var calls atomic.Int32
+			client := &http.Client{Transport: modelTestTransport(func(r *http.Request) (*http.Response, error) {
+				data := chatDone
+				if calls.Add(1) == 1 {
+					data = chatToolCall
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       &modelTestBody{Reader: strings.NewReader(data)},
+					Request:    r,
+				}, nil
+			})}
+			getWeather := functool.MustNew(functool.Config{Name: "get_weather"}, func(_ context.Context, in struct {
+				City string `json:"city"`
+			}) (string, error) {
+				return "sunny in " + in.City, nil
+			})
+			a := openaiprovider.NewChatCompletionsAgent(openai.NewClient(
+				option.WithAPIKey("test"), option.WithHTTPClient(client), option.WithMaxRetries(0),
+			), openaiprovider.AgentConfig{
+				Model: "test-model",
+				Config: agent.Config{
+					Tools: []tool.Tool{getWeather},
+					Middlewares: []agent.Middleware{
+						otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{EnableSensitiveData: tc.explicit}),
+					},
+				},
+			})
+			if _, err := a.RunText(t.Context(), "weather in Paris?", agent.WithInstructions("Be brief.")).Collect(); err != nil {
+				t.Fatal(err)
+			}
+
+			sensitiveKeys := map[string][]string{
+				"invoke_agent": {"gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions"},
+				"execute_tool": {"gen_ai.tool.call.arguments", "gen_ai.tool.call.result"},
+				"chat":         {"gen_ai.input.messages", "gen_ai.output.messages"},
+			}
+			seen := map[string]int{}
+			for _, span := range exporter.GetSpans() {
+				op, _, _ := strings.Cut(span.Name, " ")
+				attrs := map[string]string{}
+				for _, kv := range span.Attributes {
+					attrs[string(kv.Key)] = kv.Value.Emit()
+				}
+				for _, key := range sensitiveKeys[op] {
+					if _, ok := attrs[key]; ok != tc.want {
+						t.Errorf("%s span has %s = %v, want present %v", op, key, ok, tc.want)
+					}
+				}
+				if !tc.want {
+					continue
+				}
+				seen[op]++
+				switch {
+				case op == "invoke_agent":
+					if got := attrs["gen_ai.input.messages"]; !strings.Contains(got, `"role":"user"`) || !strings.Contains(got, "weather in Paris?") {
+						t.Errorf("input messages = %s", got)
+					}
+					if got := attrs["gen_ai.output.messages"]; !strings.Contains(got, `"type":"tool_call"`) ||
+						!strings.Contains(got, `"type":"tool_call_response"`) || !strings.Contains(got, "It is sunny.") {
+						t.Errorf("output messages = %s", got)
+					}
+					if got, want := attrs["gen_ai.system_instructions"], `[{"type":"text","content":"Be brief."}]`; got != want {
+						t.Errorf("system instructions = %s, want %s", got, want)
+					}
+				case op == "execute_tool":
+					if got, want := attrs["gen_ai.tool.call.arguments"], `{"city":"Paris"}`; got != want {
+						t.Errorf("tool arguments = %s, want %s", got, want)
+					}
+					if got, want := attrs["gen_ai.tool.call.result"], `"sunny in Paris"`; got != want {
+						t.Errorf("tool result = %s, want %s", got, want)
+					}
+				}
+			}
+			if tc.want && (seen["invoke_agent"] != 1 || seen["execute_tool"] != 1 || seen["chat"] != 2) {
+				t.Errorf("sensitive spans seen = %v", seen)
+			}
+		})
+	}
+}
+
 func TestOtel_Run_RecordsOperationDurationMetric(t *testing.T) {
 	exporter := setupTracer(t)
 	reader := setupMeter(t)

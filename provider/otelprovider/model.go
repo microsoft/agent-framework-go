@@ -40,6 +40,10 @@ func (m *mw) modelRun(run agent.RunFunc, metadata *modelcall.Metadata) agent.Run
 			start := time.Now()
 			callCtx, span := m.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient), trace.WithTimestamp(start), trace.WithAttributes(attrs...))
 			streaming, _ := agent.GetOption(options, agent.Stream)
+			var captured agent.Response
+			if m.enableSensitiveData {
+				setRequestContent(span, messages, options)
+			}
 			var usage message.UsageDetails
 			var hasUsage bool
 			var finishReason string
@@ -76,6 +80,9 @@ func (m *mw) modelRun(run agent.RunFunc, metadata *modelcall.Metadata) agent.Run
 				if finishReason != "" {
 					span.SetAttributes(semconv.GenAIResponseFinishReasons(finishReason))
 				}
+				if m.enableSensitiveData {
+					setResponseContent(span, &captured)
+				}
 				end := time.Now()
 				m.operationDuration.RecordSet(callCtx, end.Sub(start).Seconds(), attribute.NewSet(attrs...))
 				if hasUsage {
@@ -87,6 +94,9 @@ func (m *mw) modelRun(run agent.RunFunc, metadata *modelcall.Metadata) agent.Run
 			}()
 			for update, err := range run(callCtx, messages, options...) {
 				if update != nil {
+					if m.enableSensitiveData {
+						captured.Update(update)
+					}
 					if update.ResponseID != "" {
 						metadata.ResponseID = update.ResponseID
 					}

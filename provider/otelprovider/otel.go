@@ -6,6 +6,8 @@ import (
 	"cmp"
 	"context"
 	"iter"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/microsoft/agent-framework-go/agent"
@@ -31,8 +33,17 @@ type MiddlewareConfig struct {
 	// DisableModelTracing omits client spans and usage/duration metrics for
 	// model-adapter calls, retaining agent-run and function-tool instrumentation.
 	// By default, OpenAI, Foundry Responses, Anthropic, and Gemini adapter calls
-	// are instrumented. Raw messages and tool arguments are not captured.
+	// are instrumented. Raw messages and tool arguments are captured only when
+	// EnableSensitiveData is set.
 	DisableModelTracing bool
+
+	// EnableSensitiveData adds raw message content, system instructions,
+	// function-call arguments, and function-call results to spans. Nil uses
+	// OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT, enabled only by
+	// "true" (case-insensitive), read when the middleware is created. An
+	// explicit false overrides the environment variable. Captured data may
+	// contain PII; send it only to telemetry backends you have secured.
+	EnableSensitiveData *bool
 }
 
 // NewMiddleware creates middleware that adds OpenTelemetry tracing and metrics
@@ -45,7 +56,12 @@ type MiddlewareConfig struct {
 func NewMiddleware(cfg MiddlewareConfig) agent.Hooks {
 	name := cmp.Or(cfg.SourceName, defaultSourceName)
 	operationDuration, tokenUsage := newClientMetrics(otel.Meter(name))
+	enableSensitiveData := strings.EqualFold(os.Getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"), "true")
+	if cfg.EnableSensitiveData != nil {
+		enableSensitiveData = *cfg.EnableSensitiveData
+	}
 	m := &mw{
+		enableSensitiveData: enableSensitiveData,
 		tracer:              otel.Tracer(name),
 		operationDuration:   operationDuration,
 		tokenUsage:          tokenUsage,
@@ -77,6 +93,7 @@ type mw struct {
 	operationDuration   genaiconv.ClientOperationDuration
 	tokenUsage          genaiconv.ClientTokenUsage
 	disableModelTracing bool
+	enableSensitiveData bool
 }
 
 func (m *mw) Run(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
@@ -116,8 +133,15 @@ func (m *mw) Run(next agent.RunFunc, ctx context.Context, messages []*message.Me
 		var errorType string
 		var responseID string
 		var finishReason string
+		var captured agent.Response
+		if m.enableSensitiveData {
+			setRequestContent(span, messages, options)
+		}
 		defer func() {
 			end := time.Now()
+			if m.enableSensitiveData {
+				setResponseContent(span, &captured)
+			}
 			if responseID != "" {
 				span.SetAttributes(semconv.GenAIResponseID(responseID))
 			}
@@ -146,6 +170,9 @@ func (m *mw) Run(next agent.RunFunc, ctx context.Context, messages []*message.Me
 			// update.Usage() sums this update's UsageContent (nil-safe), so accumulate
 			// its total into the run rather than iterating Contents by hand.
 			usage.Add(update.Usage())
+			if m.enableSensitiveData {
+				captured.Update(update)
+			}
 			if !yield(update, err) {
 				return
 			}
