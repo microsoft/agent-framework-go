@@ -304,7 +304,7 @@ func responsesBuildCompletionParams(config AgentConfig, messages []*message.Mess
 					return responses.ResponseNewParams{}, fmt.Errorf("failed to convert response format schema (type %T) to JSON format: %w", schema, err)
 				}
 				params.Text.Format.OfJSONSchema = &responses.ResponseFormatTextJSONSchemaConfigParam{
-					Name:   frmt.Name,
+					Name:   responseFormatName(frmt.Name),
 					Schema: schemaMap,
 				}
 				if desc := frmt.Description; desc != "" {
