@@ -32,6 +32,9 @@ func (m *mw) traceTool(next func(context.Context) (any, error), ctx context.Cont
 	if desc := call.Function.Description(); desc != "" {
 		attrs = append(attrs, semconv.GenAIToolDescription(desc))
 	}
+	if m.enableSensitiveData && call.Arguments != "" {
+		attrs = append(attrs, semconv.GenAIToolCallArgumentsKey.String(call.Arguments))
+	}
 	ctx, span := m.tracer.Start(ctx, name, trace.WithAttributes(attrs...))
 	defer func() {
 		p := recover()
@@ -53,5 +56,11 @@ func (m *mw) traceTool(next func(context.Context) (any, error), ctx context.Cont
 			panic(p)
 		}
 	}()
-	return next(ctx)
+	result, err = next(ctx)
+	if err == nil && m.enableSensitiveData {
+		if attr, ok := toolResultAttribute(result); ok {
+			span.SetAttributes(attr)
+		}
+	}
+	return result, err
 }
