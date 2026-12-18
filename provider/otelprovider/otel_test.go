@@ -1091,13 +1091,15 @@ func TestOtel_SensitiveData(t *testing.T) {
 			), openaiprovider.AgentConfig{
 				Model: "test-model",
 				Config: agent.Config{
-					Tools: []tool.Tool{getWeather},
+					RunOptions: []agent.Option{agent.WithInstructions("Be accurate.")},
+					Tools:      []tool.Tool{getWeather},
 					Middlewares: []agent.Middleware{
 						otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{EnableSensitiveData: tc.explicit}),
 					},
 				},
 			})
-			if _, err := a.RunText(t.Context(), "weather in Paris?", agent.WithInstructions("Be brief.")).Collect(); err != nil {
+			if _, err := a.RunText(t.Context(), "weather in Paris?",
+				agent.WithInstructions("Be brief."), agent.WithInstructions("")).Collect(); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1105,6 +1107,12 @@ func TestOtel_SensitiveData(t *testing.T) {
 				"invoke_agent": {"gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions"},
 				"execute_tool": {"gen_ai.tool.call.arguments", "gen_ai.tool.call.result"},
 				"chat":         {"gen_ai.input.messages", "gen_ai.output.messages"},
+			}
+			type capturedMessage struct {
+				Parts []struct {
+					Type string `json:"type"`
+				} `json:"parts"`
+				FinishReason string `json:"finish_reason"`
 			}
 			seen := map[string]int{}
 			for _, span := range exporter.GetSpans() {
@@ -1131,8 +1139,57 @@ func TestOtel_SensitiveData(t *testing.T) {
 						!strings.Contains(got, `"type":"tool_call_response"`) || !strings.Contains(got, "It is sunny.") {
 						t.Errorf("output messages = %s", got)
 					}
-					if got, want := attrs["gen_ai.system_instructions"], `[{"type":"text","content":"Be brief."}]`; got != want {
+					if got, want := attrs["gen_ai.system_instructions"],
+						`[{"type":"text","content":"Be accurate."},{"type":"text","content":"Be brief."},{"type":"text","content":""}]`; got != want {
 						t.Errorf("system instructions = %s, want %s", got, want)
+					}
+					var output []capturedMessage
+					if err := json.Unmarshal([]byte(attrs["gen_ai.output.messages"]), &output); err != nil {
+						t.Fatalf("unmarshal output messages: %v", err)
+					}
+					var sawToolCall, sawToolResult, sawFinalText bool
+					for _, msg := range output {
+						for _, part := range msg.Parts {
+							switch part.Type {
+							case "tool_call":
+								sawToolCall = true
+								if msg.FinishReason != "" {
+									t.Errorf("tool-call finish reason = %q, want empty", msg.FinishReason)
+								}
+							case "tool_call_response":
+								sawToolResult = true
+								if msg.FinishReason != "" {
+									t.Errorf("tool-result finish reason = %q, want empty", msg.FinishReason)
+								}
+							case "text":
+								sawFinalText = true
+								if msg.FinishReason != "stop" {
+									t.Errorf("final-text finish reason = %q, want stop", msg.FinishReason)
+								}
+							}
+						}
+					}
+					if !sawToolCall || !sawToolResult || !sawFinalText {
+						t.Errorf("missing output message types: tool_call=%v tool_call_response=%v text=%v", sawToolCall, sawToolResult, sawFinalText)
+					}
+				case "chat":
+					var output []capturedMessage
+					if err := json.Unmarshal([]byte(attrs["gen_ai.output.messages"]), &output); err != nil {
+						t.Fatalf("unmarshal chat output messages: %v", err)
+					}
+					for _, msg := range output {
+						for _, part := range msg.Parts {
+							switch part.Type {
+							case "tool_call":
+								if msg.FinishReason != "tool_calls" {
+									t.Errorf("chat tool-call finish reason = %q, want tool_calls", msg.FinishReason)
+								}
+							case "text":
+								if msg.FinishReason != "stop" {
+									t.Errorf("chat text finish reason = %q, want stop", msg.FinishReason)
+								}
+							}
+						}
 					}
 				case "execute_tool":
 					if got, want := attrs["gen_ai.tool.call.arguments"], `{"city":"Paris"}`; got != want {
@@ -1147,6 +1204,38 @@ func TestOtel_SensitiveData(t *testing.T) {
 				t.Errorf("sensitive spans seen = %v", seen)
 			}
 		})
+	}
+}
+
+func TestOtel_SensitiveData_DoesNotMutateCodeInterpreterContent(t *testing.T) {
+	setupTracer(t)
+	enabled := true
+	firstOutput := &message.TextContent{Text: "first"}
+	secondOutput := &message.TextContent{Text: "second"}
+	outputs := message.Contents{firstOutput, secondOutput}
+	content := &message.CodeInterpreterToolResultContent{CallID: "ci_1", Outputs: outputs}
+	update := &agent.ResponseUpdate{
+		MessageID: "m1",
+		Role:      message.RoleAssistant,
+		Contents:  []message.Content{content},
+	}
+	a := agent.New(agent.ProviderConfig{
+		Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			return func(yield func(*agent.ResponseUpdate, error) bool) {
+				yield(update, nil)
+			}
+		},
+	}, agent.Config{Middlewares: []agent.Middleware{
+		otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{EnableSensitiveData: &enabled}),
+	}})
+	for _, err := range a.RunMessage(t.Context(), message.NewText("test")) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(content.Outputs) != 2 || content.Outputs[0] != firstOutput || content.Outputs[1] != secondOutput {
+		t.Fatalf("captured streamed outputs were mutated: %#v", content.Outputs)
 	}
 }
 

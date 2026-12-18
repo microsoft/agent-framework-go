@@ -133,14 +133,14 @@ func (m *mw) Run(next agent.RunFunc, ctx context.Context, messages []*message.Me
 		var errorType string
 		var responseID string
 		var finishReason string
-		var captured agent.Response
+		var captured capturedResponse
 		if m.enableSensitiveData {
 			setRequestContent(span, messages, options)
 		}
 		defer func() {
 			end := time.Now()
 			if m.enableSensitiveData {
-				setResponseContent(span, &captured)
+				setResponseContent(span, &captured, captured.response.FinishReason, nil)
 			}
 			if responseID != "" {
 				span.SetAttributes(semconv.GenAIResponseID(responseID))

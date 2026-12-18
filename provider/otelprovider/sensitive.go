@@ -36,12 +36,16 @@ type genAIMessage struct {
 // span. Callers must check that sensitive data capture is enabled.
 func setRequestContent(span trace.Span, messages []*message.Message, options []agent.Option) {
 	if len(messages) > 0 {
-		if value, ok := marshalMessages(messages, ""); ok {
+		if value, ok := marshalMessages(messages, nil, ""); ok {
 			span.SetAttributes(semconv.GenAIInputMessagesKey.String(value))
 		}
 	}
-	if instructions, _ := agent.GetOption(options, agent.WithInstructions); instructions != "" {
-		if data, err := json.Marshal([]genAIPart{{Type: "text", Content: instructions}}); err == nil {
+	instructions := make([]genAIPart, 0)
+	for instruction := range agent.AllOptions(options, agent.WithInstructions) {
+		instructions = append(instructions, genAIPart{Type: "text", Content: instruction})
+	}
+	if len(instructions) > 0 {
+		if data, err := json.Marshal(instructions); err == nil {
 			span.SetAttributes(semconv.GenAISystemInstructionsKey.String(string(data)))
 		}
 	}
@@ -49,23 +53,47 @@ func setRequestContent(span trace.Span, messages []*message.Message, options []a
 
 // setResponseContent records the response messages on span. Callers must
 // check that sensitive data capture is enabled.
-func setResponseContent(span trace.Span, resp *agent.Response) {
-	if len(resp.Messages) == 0 {
+func setResponseContent(span trace.Span, captured *capturedResponse, finishReason string, finishReasons map[*message.Message]string) {
+	if len(captured.response.Messages) == 0 {
 		return
 	}
-	resp.Coalesce()
-	if value, ok := marshalMessages(resp.Messages, resp.FinishReason); ok {
+	if value, ok := marshalMessages(captured.response.Messages, finishReasons, finishReason); ok {
 		span.SetAttributes(semconv.GenAIOutputMessagesKey.String(value))
 	}
 }
 
-func marshalMessages(messages []*message.Message, finishReason string) (string, bool) {
+type capturedResponse struct {
+	response      agent.Response
+	finishReasons map[*message.Message]string
+}
+
+func (captured *capturedResponse) Update(update *agent.ResponseUpdate) {
+	captured.response.Update(update)
+	if update != nil && update.FinishReason != "" && len(captured.response.Messages) > 0 {
+		if captured.finishReasons == nil {
+			captured.finishReasons = make(map[*message.Message]string)
+		}
+		captured.finishReasons[captured.response.Messages[len(captured.response.Messages)-1]] = update.FinishReason
+	}
+}
+
+func marshalMessages(messages []*message.Message, finishReasons map[*message.Message]string, finishReason string) (string, bool) {
 	out := make([]genAIMessage, 0, len(messages))
+	var finalAssistant *message.Message
+	for _, msg := range messages {
+		if msg != nil && msg.Role == message.RoleAssistant {
+			finalAssistant = msg
+		}
+	}
 	for _, msg := range messages {
 		if msg == nil {
 			continue
 		}
-		m := genAIMessage{Role: string(msg.Role), Parts: []genAIPart{}, FinishReason: finishReason}
+		reason := finishReasons[msg]
+		if msg == finalAssistant && finishReason != "" {
+			reason = finishReason
+		}
+		m := genAIMessage{Role: string(msg.Role), Parts: []genAIPart{}, FinishReason: reason}
 		for _, content := range msg.Contents {
 			if part, ok := genAIPartOf(content); ok {
 				m.Parts = append(m.Parts, part)
