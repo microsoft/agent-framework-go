@@ -1050,6 +1050,10 @@ func (b *modelTestBody) Close() error {
 }
 
 func TestOtel_SensitiveData(t *testing.T) {
+	type weatherArgs struct {
+		City string `json:"city"`
+	}
+
 	const chatToolCall = `{"id":"response-1","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}`
 	const chatDone = `{"id":"response-2","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"It is sunny."},"finish_reason":"stop"}]}`
 	for _, tc := range []struct {
@@ -1079,9 +1083,7 @@ func TestOtel_SensitiveData(t *testing.T) {
 					Request:    r,
 				}, nil
 			})}
-			getWeather := functool.MustNew(functool.Config{Name: "get_weather"}, func(_ context.Context, in struct {
-				City string `json:"city"`
-			}) (string, error) {
+			getWeather := functool.MustNew(functool.Config{Name: "get_weather"}, func(_ context.Context, in weatherArgs) (string, error) {
 				return "sunny in " + in.City, nil
 			})
 			a := openaiprovider.NewChatCompletionsAgent(openai.NewClient(
@@ -1109,7 +1111,7 @@ func TestOtel_SensitiveData(t *testing.T) {
 				op, _, _ := strings.Cut(span.Name, " ")
 				attrs := map[string]string{}
 				for _, kv := range span.Attributes {
-					attrs[string(kv.Key)] = kv.Value.Emit()
+					attrs[string(kv.Key)] = kv.Value.String()
 				}
 				for _, key := range sensitiveKeys[op] {
 					if _, ok := attrs[key]; ok != tc.want {
@@ -1120,8 +1122,8 @@ func TestOtel_SensitiveData(t *testing.T) {
 					continue
 				}
 				seen[op]++
-				switch {
-				case op == "invoke_agent":
+				switch op {
+				case "invoke_agent":
 					if got := attrs["gen_ai.input.messages"]; !strings.Contains(got, `"role":"user"`) || !strings.Contains(got, "weather in Paris?") {
 						t.Errorf("input messages = %s", got)
 					}
@@ -1132,7 +1134,7 @@ func TestOtel_SensitiveData(t *testing.T) {
 					if got, want := attrs["gen_ai.system_instructions"], `[{"type":"text","content":"Be brief."}]`; got != want {
 						t.Errorf("system instructions = %s, want %s", got, want)
 					}
-				case op == "execute_tool":
+				case "execute_tool":
 					if got, want := attrs["gen_ai.tool.call.arguments"], `{"city":"Paris"}`; got != want {
 						t.Errorf("tool arguments = %s, want %s", got, want)
 					}
