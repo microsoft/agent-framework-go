@@ -23,6 +23,11 @@ const (
 	defaultMaxMemories         = 5
 	defaultSourceID            = "foundrymemory"
 
+	// Session-state keys for the static (item-less) memory cache, fetched once
+	// per session and reused on later turns.
+	memoryStaticInitStateKey     = "foundrymemory.staticInitialized"
+	memoryStaticMemoriesStateKey = "foundrymemory.staticMemories"
+
 	// memorySearchIDStateKey stores the last search id on the session so that
 	// successive turns issue incremental memory searches.
 	memorySearchIDStateKey = "foundrymemory.previousSearchID"
@@ -64,6 +69,7 @@ type MemoryProviderConfig struct {
 // MemoryProvider backs an [agent.ContextProvider] with Foundry memory stores.
 type MemoryProvider struct {
 	client          *azaiprojects.MemoryStoresClient
+	endpoint        string
 	memoryStoreName string
 	scopeFunc       func(*agent.Session) string
 	config          MemoryProviderConfig
@@ -92,10 +98,10 @@ func NewMemoryProvider(endpoint string, credential azcore.TokenCredential, memor
 	if err != nil {
 		panic("failed to create Microsoft Foundry Projects client: " + err.Error())
 	}
-	return newMemoryProvider(client.NewMemoryStoresClient(), memoryStoreName, scope, config)
+	return newMemoryProvider(client.NewMemoryStoresClient(), endpoint, memoryStoreName, scope, config)
 }
 
-func newMemoryProvider(client *azaiprojects.MemoryStoresClient, memoryStoreName string, scope func(*agent.Session) string, config MemoryProviderConfig) *MemoryProvider {
+func newMemoryProvider(client *azaiprojects.MemoryStoresClient, endpoint, memoryStoreName string, scope func(*agent.Session) string, config MemoryProviderConfig) *MemoryProvider {
 	if client == nil {
 		panic("memory stores client is required")
 	}
@@ -123,6 +129,7 @@ func newMemoryProvider(client *azaiprojects.MemoryStoresClient, memoryStoreName 
 	}
 	p := &MemoryProvider{
 		client:          client,
+		endpoint:        strings.TrimRight(strings.TrimSpace(endpoint), "/"),
 		memoryStoreName: memoryStoreName,
 		scopeFunc:       scope,
 		config:          config,
@@ -186,57 +193,132 @@ func (p *MemoryProvider) Invoked(ctx context.Context, invoked agent.InvokedConte
 // so a blank scope is treated as a configuration error and panics, matching the contract
 // documented on [NewMemoryProvider]. A store that holds no memories for the scope responds
 // with HTTP 404, which is treated as success. Any other error is returned to the caller.
+// On success the session's cached static memories for the scope are discarded, so the
+// next run fetches them again instead of injecting deleted memories.
 func (p *MemoryProvider) EnsureStoredMemoriesDeleted(ctx context.Context, session *agent.Session) error {
 	scope := p.scope(session)
 	telemetry.MarkUsed(telemetry.FeatureFoundryMemory)
 	if _, err := p.client.DeleteScope(ctx, p.memoryStoreName, scope, nil); err != nil {
 		if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok && respErr.StatusCode == http.StatusNotFound {
+			p.clearStaticMemories(session, scope)
 			p.log(ctx, slog.LevelInfo, "foundrymemory: no stored memories to delete", "memory_store", p.memoryStoreName)
 			return nil
 		}
 		p.log(ctx, slog.LevelError, "foundrymemory: failed to delete stored memories", "memory_store", p.memoryStoreName, "error", err)
 		return err
 	}
+	p.clearStaticMemories(session, scope)
 	p.log(ctx, slog.LevelInfo, "foundrymemory: deleted stored memories", "memory_store", p.memoryStoreName)
 	return nil
 }
 
 func (p *MemoryProvider) provide(ctx context.Context, invoking agent.InvokingContext) ([]*message.Message, []agent.Option, error) {
 	telemetry.MarkUsed(telemetry.FeatureFoundryMemory)
-	items := searchMemoryItems(invoking.Messages)
-	if len(items) == 0 {
-		return nil, nil, nil
-	}
 	session, _ := agent.GetOption(invoking.Options, agent.WithSession)
 	scope := p.scope(session)
-	searchOptions := &azaiprojects.MemoryStoresClientSearchMemoriesOptions{
-		Items:   items,
-		Options: &azaiprojects.MemorySearchResultOptions{MaxMemories: p.config.MaxMemories},
-	}
-	// Thread the previous search id so successive turns perform incremental
-	// searches, matching the Python provider.
-	var previousSearchID string
-	if ok, _ := session.Get(memorySearchIDStateKey, &previousSearchID); ok && previousSearchID != "" {
-		searchOptions.PreviousSearchID = &previousSearchID
-	}
-	result, err := p.client.SearchMemories(ctx, p.memoryStoreName, scope, searchOptions)
+
+	// Static (e.g. user-profile) memories are fetched once per session with an
+	// item-less search and prepended to the contextual memories on every turn,
+	// matching the Python provider.
+	staticMemories, err := p.staticMemories(ctx, session, scope)
 	if err != nil {
-		if isCallerCancellation(ctx, err) {
-			return nil, nil, ctx.Err()
+		return nil, nil, err
+	}
+
+	var contextual []string
+	if items := searchMemoryItems(invoking.Messages); len(items) > 0 {
+		searchOptions := &azaiprojects.MemoryStoresClientSearchMemoriesOptions{
+			Items:   items,
+			Options: &azaiprojects.MemorySearchResultOptions{MaxMemories: p.config.MaxMemories},
 		}
-		p.log(ctx, slog.LevelError, "foundrymemory: failed to search memories", "memory_store", p.memoryStoreName, "error", err)
-		return nil, nil, nil
+		// Thread the previous search id so successive turns perform incremental
+		// searches, matching the Python provider.
+		var previousSearchID string
+		if ok, _ := session.Get(memorySearchIDStateKey, &previousSearchID); ok && previousSearchID != "" {
+			searchOptions.PreviousSearchID = &previousSearchID
+		}
+		result, err := p.client.SearchMemories(ctx, p.memoryStoreName, scope, searchOptions)
+		if err != nil {
+			if isCallerCancellation(ctx, err) {
+				return nil, nil, ctx.Err()
+			}
+			p.log(ctx, slog.LevelError, "foundrymemory: failed to search memories", "memory_store", p.memoryStoreName, "error", err)
+		} else {
+			if result.SearchID != nil && *result.SearchID != "" {
+				session.Set(memorySearchIDStateKey, *result.SearchID)
+			}
+			contextual = memoryContents(result.Memories)
+		}
 	}
-	if result.SearchID != nil && *result.SearchID != "" {
-		session.Set(memorySearchIDStateKey, *result.SearchID)
-	}
-	memories := memoryContents(result.Memories)
+
+	// Copy into a fresh slice so appending never mutates the cached static list.
+	memories := make([]string, 0, len(staticMemories)+len(contextual))
+	memories = append(memories, staticMemories...)
+	memories = append(memories, contextual...)
 	p.log(ctx, slog.LevelInfo, "foundrymemory: retrieved memories", "memory_store", p.memoryStoreName, "count", len(memories))
 	if len(memories) == 0 {
 		return nil, nil, nil
 	}
 	contextMessage := message.NewText(*p.config.ContextPrompt + "\n" + strings.Join(memories, "\n"))
 	return []*message.Message{contextMessage}, nil, nil
+}
+
+// staticMemories returns the scope's static (item-less) memories, fetching them
+// once per session and caching them on the session for reuse on later turns.
+// Without a session there is nowhere to cache, so it returns nothing rather
+// than issuing an item-less search on every turn. A caller cancellation is
+// returned without touching session state; any other failure is cached.
+func (p *MemoryProvider) staticMemories(ctx context.Context, session *agent.Session, scope string) ([]string, error) {
+	if session == nil {
+		return nil, nil
+	}
+	// Key the cache by store and scope so a session shared across providers, or
+	// a scope callback whose result changes between turns, does not reuse the
+	// wrong scope's static memories.
+	initKey := p.staticStateKey(memoryStaticInitStateKey, scope)
+	memKey := p.staticStateKey(memoryStaticMemoriesStateKey, scope)
+	var initialized bool
+	if ok, _ := session.Get(initKey, &initialized); ok && initialized {
+		var cached []string
+		_, _ = session.Get(memKey, &cached)
+		return cached, nil
+	}
+	result, err := p.client.SearchMemories(ctx, p.memoryStoreName, scope, &azaiprojects.MemoryStoresClientSearchMemoriesOptions{
+		Options: &azaiprojects.MemorySearchResultOptions{MaxMemories: p.config.MaxMemories},
+	})
+	if err != nil {
+		if isCallerCancellation(ctx, err) {
+			return nil, ctx.Err()
+		}
+		// Match the Python provider's one-shot semantics: cache an empty list
+		// and mark the session initialized even on failure, so a failing store
+		// is not re-queried on every subsequent turn.
+		p.log(ctx, slog.LevelError, "foundrymemory: failed to search static memories", "memory_store", p.memoryStoreName, "error", err)
+		session.Set(memKey, []string{})
+		session.Set(initKey, true)
+		return nil, nil
+	}
+	static := memoryContents(result.Memories)
+	session.Set(memKey, static)
+	session.Set(initKey, true)
+	return static, nil
+}
+
+// clearStaticMemories discards the session's cached static memories for scope.
+func (p *MemoryProvider) clearStaticMemories(session *agent.Session, scope string) {
+	if session == nil {
+		return
+	}
+	session.Delete(p.staticStateKey(memoryStaticInitStateKey, scope))
+	session.Delete(p.staticStateKey(memoryStaticMemoriesStateKey, scope))
+}
+
+// staticStateKey qualifies a static-memory session-state key with the project
+// endpoint, store and scope. Store names are only unique within a Foundry
+// project, so cached state is not shared across projects, providers or scopes
+// on one session.
+func (p *MemoryProvider) staticStateKey(prefix, scope string) string {
+	return prefix + ":" + p.endpoint + ":" + p.memoryStoreName + ":" + scope
 }
 
 func (p *MemoryProvider) store(ctx context.Context, invoked agent.InvokedContext) error {
