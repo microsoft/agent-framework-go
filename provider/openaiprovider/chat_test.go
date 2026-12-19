@@ -3304,6 +3304,40 @@ func TestChatToolResult_StructSerializedAsJSON_NonStreaming(t *testing.T) {
 	}
 }
 
+// A failed call's Result is built by toolautocall and already honors
+// IncludeDetailedErrors, so it must be sent instead of the raw error.
+func TestChatToolResult_ErrorWithResultSendsResult(t *testing.T) {
+	capturedCh := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"x","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	a := newTestClient(server)
+
+	messages := []*message.Message{
+		{Role: message.RoleUser, Contents: []message.Content{&message.TextContent{Text: "weather?"}}},
+		{Role: message.RoleAssistant, Contents: []message.Content{
+			&message.FunctionCallContent{CallID: "c1", Name: "GetWeather", Arguments: "{}"},
+		}},
+		{Role: message.RoleTool, Contents: []message.Content{
+			&message.FunctionResultContent{CallID: "c1", Result: "Error: Function failed.", Error: fmt.Errorf("db password=hunter2 rejected")},
+		}},
+	}
+	if _, err := a.Run(t.Context(), messages).Collect(); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	captured := <-capturedCh
+	if !strings.Contains(captured, "Error: Function failed.") {
+		t.Errorf("tool message does not carry the function result:\n%s", captured)
+	}
+	if strings.Contains(captured, "hunter2") {
+		t.Errorf("tool message leaked the raw error:\n%s", captured)
+	}
+}
+
 func TestChatResponseWithRefusalContent_ParsesCorrectly(t *testing.T) {
 	const input = `
 		{

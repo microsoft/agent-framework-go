@@ -926,11 +926,13 @@ func buildMessageParam(msg *message.Message) (anthropic.MessageParam, error) {
 		case *message.FunctionResultContent:
 			resStr := ""
 			switch {
-			case c.Error != nil:
+			case c.Error != nil && c.Result == nil:
 				// Surface the diagnostic text so the model sees why the tool
 				// failed, mirroring the other providers (OpenAI Responses sends
 				// "Error: %v", Gemini sends {"error": ...}). Otherwise a failed
 				// result with a nil Result would serialize to the literal "null".
+				// A result, when present, already reflects IncludeDetailedErrors
+				// and is sent instead.
 				resStr = "Error: " + c.Error.Error()
 			default:
 				switch r := c.Result.(type) {

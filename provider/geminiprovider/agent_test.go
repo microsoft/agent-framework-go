@@ -1190,6 +1190,85 @@ func TestFunctionResultMapping(t *testing.T) {
 	}
 }
 
+// TestFunctionResultErrorWithResultSendsResult verifies that a failed call's
+// Result, which toolautocall builds according to IncludeDetailedErrors, is sent
+// instead of the raw error.
+func TestFunctionResultErrorWithResultSendsResult(t *testing.T) {
+	bodyCh := make(chan []byte, 1)
+	server := httptest.NewServer(captureAndRespond(t, bodyCh, "application/json", minimalTextResponse("ok")))
+	defer server.Close()
+
+	a := newTestClient(t, server)
+
+	messages := []*message.Message{
+		{Role: message.RoleAssistant, Contents: []message.Content{
+			&message.FunctionCallContent{CallID: "call_123", Name: "get_weather", Arguments: `{}`},
+		}},
+		{Role: message.RoleTool, Contents: []message.Content{
+			&message.FunctionResultContent{
+				CallID: "call_123",
+				Result: "Error: Function failed.",
+				Error:  fmt.Errorf("db password=hunter2 rejected"),
+			},
+		}},
+	}
+	if _, err := a.Run(t.Context(), messages).Collect(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	body := string(<-bodyCh)
+	if !strings.Contains(body, `"error":"Error: Function failed."`) {
+		t.Errorf("functionResponse does not carry the function result as the error:\n%s", body)
+	}
+	if strings.Contains(body, "hunter2") {
+		t.Errorf("functionResponse leaked the raw error:\n%s", body)
+	}
+}
+
+// TestFunctionResultErrorWithTextResults verifies that a failed call whose
+// Result is bytes or raw non-JSON text is sent as text, like a successful
+// result, not as base64 or a marshalling failure.
+func TestFunctionResultErrorWithTextResults(t *testing.T) {
+	tests := []struct {
+		name   string
+		result any
+	}{
+		{"bytes", []byte("Error: Function failed.")},
+		{"raw non-JSON", json.RawMessage("Error: Function failed.")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bodyCh := make(chan []byte, 1)
+			server := httptest.NewServer(captureAndRespond(t, bodyCh, "application/json", minimalTextResponse("ok")))
+			defer server.Close()
+
+			a := newTestClient(t, server)
+
+			messages := []*message.Message{
+				{Role: message.RoleAssistant, Contents: []message.Content{
+					&message.FunctionCallContent{CallID: "call_123", Name: "get_weather", Arguments: `{}`},
+				}},
+				{Role: message.RoleTool, Contents: []message.Content{
+					&message.FunctionResultContent{
+						CallID: "call_123",
+						Result: tt.result,
+						Error:  fmt.Errorf("db password=hunter2 rejected"),
+					},
+				}},
+			}
+			if _, err := a.Run(t.Context(), messages).Collect(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			body := string(<-bodyCh)
+			if !strings.Contains(body, `"error":"Error: Function failed."`) {
+				t.Errorf("functionResponse does not carry the result text as the error:\n%s", body)
+			}
+			if strings.Contains(body, "hunter2") {
+				t.Errorf("functionResponse leaked the raw error:\n%s", body)
+			}
+		})
+	}
+}
+
 // TestFunctionResultMissingCallID verifies that a FunctionResultContent with no
 // matching function call returns an error.
 func TestFunctionResultMissingCallID(t *testing.T) {

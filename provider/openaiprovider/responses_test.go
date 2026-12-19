@@ -8748,6 +8748,40 @@ func TestResponsesToolResult_StructSerializedAsJSON(t *testing.T) {
 	}
 }
 
+// A failed call's Result is built by toolautocall and already honors
+// IncludeDetailedErrors, so it must be sent instead of the raw error.
+func TestResponsesToolResult_ErrorWithResultSendsResult(t *testing.T) {
+	capturedCh := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedCh <- string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_test","object":"response","created_at":1741891428,"status":"completed","error":null,"incomplete_details":null,"model":"gpt-4o-mini","output":[{"type":"message","id":"msg_test","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}]}`)
+	}))
+	defer server.Close()
+	a := newTestResponsesClient(server, "gpt-4o-mini")
+
+	messages := []*message.Message{
+		{Role: message.RoleUser, Contents: []message.Content{&message.TextContent{Text: "weather?"}}},
+		{Role: message.RoleAssistant, Contents: []message.Content{
+			&message.FunctionCallContent{CallID: "c1", Name: "GetWeather", Arguments: "{}"},
+		}},
+		{Role: message.RoleTool, Contents: []message.Content{
+			&message.FunctionResultContent{CallID: "c1", Result: "Error: Function failed.", Error: fmt.Errorf("db password=hunter2 rejected")},
+		}},
+	}
+	if _, err := a.Run(t.Context(), messages).Collect(); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	captured := <-capturedCh
+	if !strings.Contains(captured, "Error: Function failed.") {
+		t.Errorf("function_call_output does not carry the function result:\n%s", captured)
+	}
+	if strings.Contains(captured, "hunter2") {
+		t.Errorf("function_call_output leaked the raw error:\n%s", captured)
+	}
+}
+
 func TestResponsesStreamingImageGenerationCall_NoPartial_EmitsResultOnDone(t *testing.T) {
 	// The partial_image events are only sent when partial_images > 0. In the
 	// default case the finished image arrives only on output_item.done, so the
