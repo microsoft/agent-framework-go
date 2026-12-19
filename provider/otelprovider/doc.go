@@ -13,7 +13,9 @@
 // token usage, and errors. They are children of the agent span; tool execution
 // remains outside those model spans. SDK retries and any remote server-side
 // orchestration stay within the corresponding adapter-call span. Prompt content,
-// tool arguments, and tool results are not recorded by model tracing.
+// tool arguments, and tool results are not recorded unless
+// [MiddlewareConfig.EnableSensitiveData] is enabled, which adds them to agent,
+// model, and tool spans.
 // Adapters supply neutral model metadata; instrumentation stays in this package.
 // Nested agents use their own middleware settings rather than inheriting model
 // tracing from a parent. Native SDK instrumentation may produce additional spans
