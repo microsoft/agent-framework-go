@@ -854,6 +854,10 @@ func toFunctionResponseMap(c *message.FunctionResultContent) (map[string]any, er
 			return map[string]any{"error": c.Error.Error()}, nil
 		case string:
 			return map[string]any{"error": r}, nil
+		case []byte:
+			return map[string]any{"error": string(r)}, nil
+		case json.RawMessage:
+			return map[string]any{"error": string(r)}, nil
 		default:
 			data, err := json.Marshal(r)
 			if err != nil {
