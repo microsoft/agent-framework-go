@@ -909,8 +909,9 @@ func buildMessageParam(msg *message.Message) (anthropic.MessageParam, error) {
 				content = append(content, anthropic.NewRedactedThinkingBlock(c.ProtectedData))
 			}
 		case *message.FunctionCallContent:
-			// Parse the JSON string arguments into a map for Anthropic SDK
-			var args map[string]any
+			// Decode only the top level: keeping each value as raw JSON avoids
+			// rounding large integers through float64 when replaying history.
+			var args map[string]json.RawMessage
 			if c.Arguments != "" {
 				if err := json.Unmarshal([]byte(c.Arguments), &args); err != nil {
 					return anthropic.MessageParam{}, fmt.Errorf("failed to unmarshal tool arguments: %w", err)
@@ -920,7 +921,7 @@ func buildMessageParam(msg *message.Message) (anthropic.MessageParam, error) {
 				// Anthropic requires a tool_use block's input to be an object; a
 				// nil map serializes to null (rejected by the API), so send {}
 				// for a tool call with empty or absent arguments.
-				args = map[string]any{}
+				args = map[string]json.RawMessage{}
 			}
 			content = append(content, anthropic.NewToolUseBlock(c.CallID, args, c.Name))
 		case *message.FunctionResultContent:
