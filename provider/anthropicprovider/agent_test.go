@@ -711,6 +711,28 @@ func TestAgentConfigExplicitMaxTokensUsesProvidedValue(t *testing.T) {
 	}
 }
 
+func TestMessageNewParamsToolsAreKeptAlongsideAgentTools(t *testing.T) {
+	fn := functool.MustNew(functool.Config{Name: "TestFunction", Description: "A test function"},
+		func(context.Context, struct{}) (string, error) { return "test result", nil })
+	_, request := captureAgentConfigRequest(t, anthropicprovider.AgentConfig{
+		Model: "test-model",
+		Config: agent.Config{Tools: []tool.Tool{fn}, RunOptions: []agent.Option{
+			anthropicprovider.MessageNewParams(anthropic.MessageNewParams{Tools: []anthropic.ToolUnionParam{
+				{OfBashTool20250124: &anthropic.ToolBash20250124Param{}},
+			}}),
+		}},
+	})
+	tools, ok := request["tools"].([]any)
+	if !ok || len(tools) != 2 {
+		t.Fatalf("tools = %#v, want bash and TestFunction", request["tools"])
+	}
+	for i, want := range []string{"bash", "TestFunction"} {
+		if got := tools[i].(map[string]any)["name"]; got != want {
+			t.Errorf("tools[%d].name = %#v, want %q", i, got, want)
+		}
+	}
+}
+
 func captureAgentConfigRequest(t *testing.T, config anthropicprovider.AgentConfig) (*agent.Agent, map[string]any) {
 	t.Helper()
 	requests := make(chan map[string]any, 1)

@@ -619,6 +619,7 @@ func (a *client) buildMessageParams(messages []*message.Message, opts []agent.Op
 		// struct); the gemini provider clones for the same reason.
 		params.System = slices.Clone(params.System)
 		params.Messages = slices.Clone(params.Messages)
+		params.Tools = slices.Clone(params.Tools)
 	}
 	params.Model = cmp.Or(params.Model, a.config.Model)
 	params.MaxTokens = cmp.Or(params.MaxTokens, 4096)
@@ -703,7 +704,7 @@ func (a *client) buildMessageParams(messages []*message.Message, opts []agent.Op
 		}
 	}
 	if len(tools) > 0 {
-		params.Tools = tools
+		params.Tools = append(params.Tools, tools...)
 	}
 
 	if mode, ok := agent.GetOption(opts, agent.WithToolMode); ok {
