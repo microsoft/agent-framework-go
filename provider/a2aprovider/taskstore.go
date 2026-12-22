@@ -15,7 +15,7 @@ import (
 // IsolationKeyScopedTaskStoreConfig configures task-store partitioning.
 type IsolationKeyScopedTaskStoreConfig struct {
 	// ResolveKey resolves the isolation key for each operation. A nil resolver or
-	// an empty key means no key is available. Resolver errors are always returned.
+	// an empty or whitespace-only key means no key is available. Resolver errors are always returned.
 	// The resolver must be safe for concurrent calls and use a trusted identity,
 	// not an unvalidated client-supplied tenant or task identifier.
 	ResolveKey func(context.Context) (string, error)
@@ -74,7 +74,7 @@ func (s *isolationKeyScopedTaskStore) prefix(ctx context.Context) (string, error
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if key == "" {
+	if strings.TrimSpace(key) == "" {
 		if !s.config.AllowUnscoped {
 			return "", errors.New("a2aprovider: task isolation key is required")
 		}

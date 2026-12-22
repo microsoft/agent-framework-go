@@ -146,10 +146,10 @@ func (f EvaluatorFunc) Evaluate(ctx context.Context, loop *Context) (Evaluation,
 }
 
 // New creates loop middleware.
-func New(cfg Config) agent.Middleware {
-	return agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+func New(cfg Config) agent.Hooks {
+	return agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return run(cfg, next, ctx, messages, opts...)
-	})
+	}}
 }
 
 func run(cfg Config, next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {

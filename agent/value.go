@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+
+	"github.com/microsoft/agent-framework-go/internal/sessionstate"
 )
 
 // stateValue wraps a session state value in either serialized or deserialized form,
@@ -38,6 +40,10 @@ func stateValueDestination(out any) (reflect.Value, error) {
 }
 
 func (v *stateValue) readInto(out any) (bool, error) {
+	destination, strict := out.(sessionstate.StrictDestination)
+	if strict {
+		out = destination.Value
+	}
 	outValue, err := stateValueDestination(out)
 	if err != nil {
 		return false, err
@@ -49,7 +55,16 @@ func (v *stateValue) readInto(out any) (bool, error) {
 
 	if v.hasCached {
 		if v.cachedTyp != requestedType {
-			return false, nil
+			if !strict {
+				return false, nil
+			}
+			if v.raw == nil {
+				return false, fmt.Errorf("stored type %v does not match requested type %v", v.cachedTyp, requestedType)
+			}
+			// A previous reader may have cached another type. Decode the
+			// checkpoint for the provider without replacing that cache.
+			err := json.Unmarshal(v.raw, out)
+			return err == nil, err
 		}
 		cachedValue := reflect.ValueOf(v.cached)
 		if !cachedValue.IsValid() {
@@ -63,6 +78,9 @@ func (v *stateValue) readInto(out any) (bool, error) {
 		return false, nil
 	}
 	if err := json.Unmarshal(v.raw, out); err != nil {
+		if strict {
+			return false, err
+		}
 		return false, nil
 	}
 	v.cached = outValue.Elem().Interface()

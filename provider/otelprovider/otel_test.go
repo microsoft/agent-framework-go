@@ -409,7 +409,7 @@ func TestOtel_AutoWire_NonModelRunPreservesAbsentOptions(t *testing.T) {
 		}
 	}
 	middleware := otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{})
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("hi")}) {
+	for _, err := range middleware.Agent(next, t.Context(), []*message.Message{message.NewText("hi")}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -860,7 +860,7 @@ func TestOtel_ModelTracing_NestedAgentsUseOwnConfiguration(t *testing.T) {
 					modelcall.RecordResponse(ctx, "served-parent", fmt.Sprintf("parent-%d", calls))
 					return runner.Run(ctx, messages, options...)
 				}, func([]agent.Option) string { return "parent-model" }),
-				Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
 				Name:  "Parent",
 				Tools: []tool.Tool{agenttool.New(child, agenttool.Config{})},
@@ -1049,6 +1049,196 @@ func (b *modelTestBody) Close() error {
 	return nil
 }
 
+func TestOtel_SensitiveData(t *testing.T) {
+	type weatherArgs struct {
+		City string `json:"city"`
+	}
+
+	const chatToolCall = `{"id":"response-1","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}`
+	const chatDone = `{"id":"response-2","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"It is sunny."},"finish_reason":"stop"}]}`
+	for _, tc := range []struct {
+		name     string
+		env      string
+		explicit *bool
+		want     bool
+	}{
+		{name: "default off"},
+		{name: "explicit on", explicit: new(true), want: true},
+		{name: "environment on", env: "TRUE", want: true},
+		{name: "explicit off overrides environment", env: "true", explicit: new(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.env)
+			exporter := setupTracer(t)
+			var calls atomic.Int32
+			client := &http.Client{Transport: modelTestTransport(func(r *http.Request) (*http.Response, error) {
+				data := chatDone
+				if calls.Add(1) == 1 {
+					data = chatToolCall
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       &modelTestBody{Reader: strings.NewReader(data)},
+					Request:    r,
+				}, nil
+			})}
+			getWeather := functool.MustNew(functool.Config{Name: "get_weather"}, func(_ context.Context, in weatherArgs) (string, error) {
+				return "sunny in " + in.City, nil
+			})
+			a := openaiprovider.NewChatCompletionsAgent(openai.NewClient(
+				option.WithAPIKey("test"), option.WithHTTPClient(client), option.WithMaxRetries(0),
+			), openaiprovider.AgentConfig{
+				Model: "test-model",
+				Config: agent.Config{
+					RunOptions: []agent.Option{agent.WithInstructions("Be accurate.")},
+					Tools:      []tool.Tool{getWeather},
+					Middlewares: []agent.Middleware{
+						otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{EnableSensitiveData: tc.explicit}),
+					},
+				},
+			})
+			if _, err := a.RunText(t.Context(), "weather in Paris?",
+				agent.WithInstructions("Be brief."), agent.WithInstructions("")).Collect(); err != nil {
+				t.Fatal(err)
+			}
+
+			sensitiveKeys := map[string][]string{
+				"invoke_agent": {"gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions"},
+				"execute_tool": {"gen_ai.tool.call.arguments", "gen_ai.tool.call.result"},
+				"chat":         {"gen_ai.input.messages", "gen_ai.output.messages"},
+			}
+			type capturedMessage struct {
+				Parts []struct {
+					Type string `json:"type"`
+				} `json:"parts"`
+				FinishReason string `json:"finish_reason"`
+			}
+			seen := map[string]int{}
+			for _, span := range exporter.GetSpans() {
+				op, _, _ := strings.Cut(span.Name, " ")
+				attrs := map[string]string{}
+				for _, kv := range span.Attributes {
+					attrs[string(kv.Key)] = kv.Value.String()
+				}
+				for _, key := range sensitiveKeys[op] {
+					if _, ok := attrs[key]; ok != tc.want {
+						t.Errorf("%s span has %s = %v, want present %v", op, key, ok, tc.want)
+					}
+				}
+				if !tc.want {
+					continue
+				}
+				seen[op]++
+				switch op {
+				case "invoke_agent":
+					if got := attrs["gen_ai.input.messages"]; !strings.Contains(got, `"role":"user"`) || !strings.Contains(got, "weather in Paris?") {
+						t.Errorf("input messages = %s", got)
+					}
+					if got := attrs["gen_ai.output.messages"]; !strings.Contains(got, `"type":"tool_call"`) ||
+						!strings.Contains(got, `"type":"tool_call_response"`) || !strings.Contains(got, "It is sunny.") {
+						t.Errorf("output messages = %s", got)
+					}
+					if got, want := attrs["gen_ai.system_instructions"],
+						`[{"type":"text","content":"Be accurate."},{"type":"text","content":"Be brief."},{"type":"text","content":""}]`; got != want {
+						t.Errorf("system instructions = %s, want %s", got, want)
+					}
+					var output []capturedMessage
+					if err := json.Unmarshal([]byte(attrs["gen_ai.output.messages"]), &output); err != nil {
+						t.Fatalf("unmarshal output messages: %v", err)
+					}
+					var sawToolCall, sawToolResult, sawFinalText bool
+					for _, msg := range output {
+						for _, part := range msg.Parts {
+							switch part.Type {
+							case "tool_call":
+								sawToolCall = true
+								if msg.FinishReason != "" {
+									t.Errorf("tool-call finish reason = %q, want empty", msg.FinishReason)
+								}
+							case "tool_call_response":
+								sawToolResult = true
+								if msg.FinishReason != "" {
+									t.Errorf("tool-result finish reason = %q, want empty", msg.FinishReason)
+								}
+							case "text":
+								sawFinalText = true
+								if msg.FinishReason != "stop" {
+									t.Errorf("final-text finish reason = %q, want stop", msg.FinishReason)
+								}
+							}
+						}
+					}
+					if !sawToolCall || !sawToolResult || !sawFinalText {
+						t.Errorf("missing output message types: tool_call=%v tool_call_response=%v text=%v", sawToolCall, sawToolResult, sawFinalText)
+					}
+				case "chat":
+					var output []capturedMessage
+					if err := json.Unmarshal([]byte(attrs["gen_ai.output.messages"]), &output); err != nil {
+						t.Fatalf("unmarshal chat output messages: %v", err)
+					}
+					for _, msg := range output {
+						for _, part := range msg.Parts {
+							switch part.Type {
+							case "tool_call":
+								if msg.FinishReason != "tool_calls" {
+									t.Errorf("chat tool-call finish reason = %q, want tool_calls", msg.FinishReason)
+								}
+							case "text":
+								if msg.FinishReason != "stop" {
+									t.Errorf("chat text finish reason = %q, want stop", msg.FinishReason)
+								}
+							}
+						}
+					}
+				case "execute_tool":
+					if got, want := attrs["gen_ai.tool.call.arguments"], `{"city":"Paris"}`; got != want {
+						t.Errorf("tool arguments = %s, want %s", got, want)
+					}
+					if got, want := attrs["gen_ai.tool.call.result"], `"sunny in Paris"`; got != want {
+						t.Errorf("tool result = %s, want %s", got, want)
+					}
+				}
+			}
+			if tc.want && (seen["invoke_agent"] != 1 || seen["execute_tool"] != 1 || seen["chat"] != 2) {
+				t.Errorf("sensitive spans seen = %v", seen)
+			}
+		})
+	}
+}
+
+func TestOtel_SensitiveData_DoesNotMutateCodeInterpreterContent(t *testing.T) {
+	setupTracer(t)
+	enabled := true
+	firstOutput := &message.TextContent{Text: "first"}
+	secondOutput := &message.TextContent{Text: "second"}
+	outputs := message.Contents{firstOutput, secondOutput}
+	content := &message.CodeInterpreterToolResultContent{CallID: "ci_1", Outputs: outputs}
+	update := &agent.ResponseUpdate{
+		MessageID: "m1",
+		Role:      message.RoleAssistant,
+		Contents:  []message.Content{content},
+	}
+	a := agent.New(agent.ProviderConfig{
+		Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			return func(yield func(*agent.ResponseUpdate, error) bool) {
+				yield(update, nil)
+			}
+		},
+	}, agent.Config{Middlewares: []agent.Middleware{
+		otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{EnableSensitiveData: &enabled}),
+	}})
+	for _, err := range a.RunMessage(t.Context(), message.NewText("test")) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(content.Outputs) != 2 || content.Outputs[0] != firstOutput || content.Outputs[1] != secondOutput {
+		t.Fatalf("captured streamed outputs were mutated: %#v", content.Outputs)
+	}
+}
+
 func TestOtel_Run_RecordsOperationDurationMetric(t *testing.T) {
 	exporter := setupTracer(t)
 	reader := setupMeter(t)
@@ -1175,7 +1365,7 @@ func TestOtel_Run_DoesNotRecordUnreportedTokenUsage(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1199,7 +1389,7 @@ func TestOtel_Run_DoesNotRecordEmptyUsageContent(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1225,7 +1415,7 @@ func TestOtel_Run_DoesNotRecordTokenMetricForOptionalCountersOnly(t *testing.T) 
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1249,7 +1439,7 @@ func TestOtel_Run_MetricErrorAttributes(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if !errors.Is(err, testErr) {
 			t.Fatalf("middleware error = %v, want %v", err, testErr)
 		}
@@ -1303,7 +1493,7 @@ func TestOtel_Run_RecordsMetricsOnEarlyBreak(t *testing.T) {
 		}
 	}
 
-	for _, err := range mw.Run(next, t.Context(), nil) {
+	for _, err := range mw.Agent(next, t.Context(), nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1334,7 +1524,7 @@ func TestOtel_Run_CreatesSpan(t *testing.T) {
 
 	messages := []*message.Message{message.NewText("test message")}
 
-	seq := mw.Run(next, t.Context(), messages)
+	seq := mw.Agent(next, t.Context(), messages)
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1561,7 +1751,7 @@ func TestOtel_Run_RecordsError(t *testing.T) {
 
 	messages := []*message.Message{message.NewText("test message")}
 
-	seq := mw.Run(next, t.Context(), messages)
+	seq := mw.Agent(next, t.Context(), messages)
 	for _, err := range seq {
 		if !errors.Is(err, testErr) {
 			t.Fatalf("middleware error = %v, want %v", err, testErr)
@@ -1619,7 +1809,7 @@ func TestOtel_Run_CustomSourceName(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1648,7 +1838,7 @@ func TestOtel_Run_DefaultSourceName(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1679,7 +1869,7 @@ func TestOtel_Run_PropagatesContext(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1718,7 +1908,7 @@ func TestOtel_Run_HandlesMultipleUpdates(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -1745,8 +1935,8 @@ func TestOtel_Run_EmitsExecuteToolSpanForAutocall(t *testing.T) {
 		source     string
 		wantSource string
 	}{
-		{name: "middleware fallback", middleware: true, wantSource: "test-source"},
-		{name: "explicit override", middleware: true, explicit: true, source: "tool-source", wantSource: "tool-source"},
+		{name: "agent and function hooks", middleware: true, wantSource: "test-source"},
+		{name: "separate function hook source", middleware: true, explicit: true, source: "tool-source", wantSource: "tool-source"},
 		{name: "tool only", explicit: true, source: "tool-source", wantSource: "tool-source"},
 		{name: "default source", explicit: true, wantSource: "github.com/microsoft/agent-framework-go"},
 		{name: "disabled"},
@@ -1775,26 +1965,25 @@ func TestOtel_Run_EmitsExecuteToolSpanForAutocall(t *testing.T) {
 						return "sunny", nil
 					},
 				)
-				var middlewares []agent.Middleware
+				var hooks agent.Hooks
 				var wantSpans int
 				if tc.middleware {
-					middlewares = append(middlewares, otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"}))
+					hooks = otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"})
 					wantSpans++
 				}
-				var config toolautocall.Config
 				if tc.explicit {
-					config.Tracer = otelprovider.NewToolTracer(tc.source)
+					hooks.Function = otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: tc.source}).Function
 				}
 				if tc.wantSource != "" {
 					wantSpans++
 				}
-				middlewares = append(middlewares, toolautocall.New(config))
 				a := agent.New(agent.ProviderConfig{
-					Run: runner.Run,
+					Run:     runner.Run,
+					RunLoop: toolautocall.New(toolautocall.Config{}),
 				}, agent.Config{
 					ID:          "test-agent-id",
 					Name:        "test-agent",
-					Middlewares: middlewares,
+					Middlewares: []agent.Middleware{hooks},
 					Tools:       []tool.Tool{getWeather},
 				})
 
@@ -1880,12 +2069,12 @@ func TestOtel_Run_ExecuteToolSpan_EmptyCallIDFallsBackToUnknown(t *testing.T) {
 	)
 
 	a := agent.New(agent.ProviderConfig{
-		Run: runner.Run,
+		Run:     runner.Run,
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}, agent.Config{
 		Name: "test-agent",
 		Middlewares: []agent.Middleware{
 			otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"}),
-			toolautocall.New(toolautocall.Config{}),
 		},
 		Tools: []tool.Tool{getWeather},
 	})
@@ -1913,13 +2102,14 @@ func TestOtel_Run_ExecuteToolSpan_EmptyCallIDFallsBackToUnknown(t *testing.T) {
 func TestOtel_Run_ExecuteToolSpan_SetsErrorTypeOnToolError(t *testing.T) {
 	toolErr := errors.New("tool failure")
 	for _, tc := range []struct {
-		name    string
-		err     error
-		panic   bool
-		wantErr error
+		name       string
+		err        error
+		panicValue any
+		wantErr    error
 	}{
 		{name: "error", err: toolErr, wantErr: toolErr},
-		{name: "panic", err: toolErr, panic: true, wantErr: fmt.Errorf("tool execution panic: %w", toolErr)},
+		{name: "panic error", panicValue: toolErr, wantErr: fmt.Errorf("tool execution panic: %w", toolErr)},
+		{name: "panic value", panicValue: "failure", wantErr: errors.New("tool execution panic: failure")},
 		{name: "cancellation", err: context.Canceled, wantErr: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1939,24 +2129,38 @@ func TestOtel_Run_ExecuteToolSpan_SetsErrorTypeOnToolError(t *testing.T) {
 			failingTool := functool.MustNew(
 				functool.Config{Name: "failing_tool"},
 				func(ctx context.Context, args struct{}) (string, error) {
-					if tc.panic {
-						panic(tc.err)
+					if tc.panicValue != nil {
+						panic(tc.panicValue)
 					}
 					return "", tc.err
 				},
 			)
+			var panicSeen any
+			outer := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, _ *agent.FunctionInvocationContext) (any, error) {
+				defer func() {
+					if p := recover(); p != nil {
+						panicSeen = p
+						panic(p)
+					}
+				}()
+				return next(ctx)
+			}}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run,
+				Run:     runner.Run,
+				RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{
 				Name: "test-agent",
 				Middlewares: []agent.Middleware{
+					outer,
 					otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{SourceName: "test-source"}),
-					toolautocall.New(toolautocall.Config{}),
 				},
 				Tools: []tool.Tool{failingTool},
 			})
 			if _, err := a.RunText(t.Context(), "go").Collect(); err != nil {
 				t.Fatal(err)
+			}
+			if panicSeen != tc.panicValue {
+				t.Fatalf("outer middleware saw panic %v, want %v", panicSeen, tc.panicValue)
 			}
 			executeToolSpan := findSpanByOperation(t, exporter.GetSpans(), "execute_tool")
 			attrs := make(map[string]string)
@@ -1969,8 +2173,8 @@ func TestOtel_Run_ExecuteToolSpan_SetsErrorTypeOnToolError(t *testing.T) {
 			if executeToolSpan.Status.Code != codes.Error || executeToolSpan.Status.Description != tc.wantErr.Error() {
 				t.Errorf("span status = %+v, want error %q", executeToolSpan.Status, tc.wantErr)
 			}
-			if !slices.ContainsFunc(executeToolSpan.Events, func(event sdktrace.Event) bool { return event.Name == "exception" }) {
-				t.Error("expected execute_tool span to have an exception event")
+			if events := executeToolSpan.Events; len(events) != 1 || events[0].Name != "exception" {
+				t.Errorf("execute_tool events = %v, want one exception", events)
 			}
 		})
 	}
@@ -2004,7 +2208,7 @@ func TestOtel_Run_HandlesEarlyBreak(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 
 	count := 0
 	for _, err := range seq {
@@ -2040,7 +2244,7 @@ func TestOtel_Run_UnknownProviderWhenNoMetadata(t *testing.T) {
 	}
 
 	// Use context without metadata
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	for _, err := range seq {
 		if err != nil {
 			t.Fatal(err)
@@ -2081,7 +2285,7 @@ func TestOtel_Run_RecordsMultipleErrors(t *testing.T) {
 		}
 	}
 
-	seq := mw.Run(next, t.Context(), []*message.Message{})
+	seq := mw.Agent(next, t.Context(), []*message.Message{})
 	wantErrors := []error{err1, err2}
 	for _, err := range seq {
 		if callCount >= len(wantErrors) {

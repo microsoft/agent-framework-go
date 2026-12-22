@@ -19,7 +19,7 @@ import (
 )
 
 var (
-	serverURL = cmp.Or(os.Getenv("AGUI_SERVER_URL"), "http://localhost:8888")
+	serverURL = cmp.Or(os.Getenv("AGUI_SERVER_URL"), "http://127.0.0.1:8888")
 	_         = demo.NewLogger(
 		"AG-UI Human-in-the-Loop Client",
 		"Connects to an AG-UI server over SSE. Start the matching server first.",

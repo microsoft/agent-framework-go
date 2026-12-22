@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/microsoft/agent-framework-go/agent"
 	"github.com/microsoft/agent-framework-go/agent/harness/toolautocall"
 	"github.com/microsoft/agent-framework-go/format"
@@ -95,16 +96,15 @@ func NewChatCompletionsAgent(oclient openai.Client, config AgentConfig) *agent.A
 	if config.ToolAutoCall != nil {
 		autoCall = *config.ToolAutoCall
 	}
-	providerMiddlewares := []agent.Middleware{toolautocall.New(autoCall)}
 	return agent.New(agent.ProviderConfig{
 		ProviderName: cmp.Or(config.ProviderName, "openai"),
 		Run: modelcall.Wrap(c.run, func(options []agent.Option) string {
 			params, _ := agent.GetOption(options, ChatCompletionNewParams)
 			return cmp.Or(params.Model, config.Model)
 		}),
-		Middlewares: providerMiddlewares,
-		Format:      c.formatOf,
-		Unmarshal:   c.unmarshal,
+		RunLoop:   toolautocall.New(autoCall),
+		Format:    c.formatOf,
+		Unmarshal: c.unmarshal,
 	}, config.Config)
 }
 
@@ -151,14 +151,8 @@ func (a *chatClient) run(ctx context.Context, messages []*message.Message, optio
 		var finishReason string
 		if len(resp.Choices) > 0 {
 			choice := resp.Choices[0]
-			contents = make([]message.Content, 0, 1+len(choice.Message.ToolCalls))
-			for _, tc := range choice.Message.ToolCalls {
-				contents = append(contents, &message.FunctionCallContent{
-					CallID:    tc.ID,
-					Name:      tc.Function.Name,
-					Arguments: tc.Function.Arguments,
-				})
-			}
+			legacy := choice.Message.FunctionCall //nolint:staticcheck // Older endpoints still return function_call.
+			contents = chatToolCallContents(choice.Message.ToolCalls, legacy.Name, legacy.Arguments)
 			if choice.Message.Content != "" || len(choice.Message.Annotations) > 0 {
 				textContent := &message.TextContent{Text: choice.Message.Content}
 				populateChatAnnotations(choice.Message.Annotations, textContent)
@@ -198,12 +192,23 @@ func (a *chatClient) run(ctx context.Context, messages []*message.Message, optio
 		stream := a.client.Chat.Completions.NewStreaming(ctx, body, telemetryOption)
 		defer func() { _ = stream.Close() }()
 		var acc openai.ChatCompletionAccumulator
+		var legacyName, legacyArgs strings.Builder
 		var created int64
 		for stream.Next() {
 			chunk := stream.Current()
 			modelcall.RecordResponse(ctx, chunk.Model, chunk.ID)
 			if !acc.AddChunk(chunk) {
 				continue
+			}
+			// The SDK accumulator omits legacy function_call deltas. Assemble the
+			// first choice's call for the same terminal update as modern tool calls.
+			for i := range chunk.Choices {
+				if chunk.Choices[i].Index == 0 {
+					legacy := chunk.Choices[i].Delta.FunctionCall //nolint:staticcheck // Older endpoints still stream function_call.
+					legacyName.WriteString(legacy.Name)
+					legacyArgs.WriteString(legacy.Arguments)
+					break
+				}
 			}
 			if created <= 0 && chunk.Created > 0 {
 				created = chunk.Created
@@ -245,14 +250,7 @@ func (a *chatClient) run(ctx context.Context, messages []*message.Message, optio
 			return
 		}
 		choice := acc.Choices[0]
-		var contents []message.Content
-		for _, tc := range choice.Message.ToolCalls {
-			contents = append(contents, &message.FunctionCallContent{
-				CallID:    tc.ID,
-				Name:      tc.Function.Name,
-				Arguments: tc.Function.Arguments,
-			})
-		}
+		contents := chatToolCallContents(choice.Message.ToolCalls, legacyName.String(), legacyArgs.String())
 		if choice.Message.Refusal != "" {
 			contents = append(contents, &message.ErrorContent{Message: choice.Message.Refusal, ErrorCode: "Refusal"})
 		}
@@ -267,6 +265,26 @@ func (a *chatClient) run(ctx context.Context, messages []*message.Message, optio
 			}, nil)
 		}
 	}
+}
+
+func chatToolCallContents(calls []openai.ChatCompletionMessageToolCallUnion, legacyName, legacyArgs string) []message.Content {
+	if len(calls) == 0 && legacyName != "" {
+		// Legacy calls have no ID. Supply one so a tool result can refer to this call.
+		return []message.Content{&message.FunctionCallContent{
+			CallID:    uuid.NewString(),
+			Name:      legacyName,
+			Arguments: legacyArgs,
+		}}
+	}
+	contents := make([]message.Content, len(calls))
+	for i, call := range calls {
+		contents[i] = &message.FunctionCallContent{
+			CallID:    call.ID,
+			Name:      call.Function.Name,
+			Arguments: call.Function.Arguments,
+		}
+	}
+	return contents
 }
 
 // normalizeChatFinishReason maps the deprecated "function_call" finish reason,

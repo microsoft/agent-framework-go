@@ -64,9 +64,8 @@ func NewAgent(cclient *copilot.Client, config AgentConfig) *agent.Agent {
 		cfg:    config,
 	}
 	return agent.New(agent.ProviderConfig{
-		ProviderName:         "copilot",
-		Run:                  p.run,
-		ManagesToolExecution: true,
+		ProviderName: "copilot",
+		Run:          p.run,
 	}, config.Config)
 }
 
@@ -481,7 +480,7 @@ func copilotTools(options []agent.Option) []copilot.Tool {
 		if !ok {
 			continue
 		}
-		converted, err := toCopilotTool(funcTool)
+		converted, err := toCopilotTool(funcTool, options)
 		if err != nil {
 			converted = copilot.Tool{
 				Name:        funcTool.Name(),
@@ -493,7 +492,7 @@ func copilotTools(options []agent.Option) []copilot.Tool {
 	return out
 }
 
-func toCopilotTool(funcTool tool.FuncTool) (copilot.Tool, error) {
+func toCopilotTool(funcTool tool.FuncTool, options []agent.Option) (copilot.Tool, error) {
 	parameters, err := schemaMap(funcTool.Schema())
 	if err != nil {
 		return copilot.Tool{}, err
@@ -511,8 +510,11 @@ func toCopilotTool(funcTool tool.FuncTool) (copilot.Tool, error) {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			ctx = agent.WithFuncCallID(ctx, invocation.ToolCallID)
-			result, err := funcTool.Call(ctx, arguments)
+			call := agent.FunctionInvocationContext{Function: funcTool, CallID: invocation.ToolCallID, Arguments: arguments}
+			result, err := call.Invoke(ctx, options)
+			if call.Terminate {
+				err = errors.Join(err, errors.New("copilotprovider: graceful tool termination is not supported"))
+			}
 			if err != nil {
 				return copilot.ToolResult{}, err
 			}

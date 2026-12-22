@@ -66,7 +66,7 @@ func TestServedModelHeaderDoesNotLeakAcrossServiceCalls(t *testing.T) {
 	defer server.Close()
 
 	var call int
-	twice := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	twice := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			for range 2 {
 				call++
@@ -77,7 +77,8 @@ func TestServedModelHeaderDoesNotLeakAcrossServiceCalls(t *testing.T) {
 				}
 			}
 		}
-	})
+	}}
+
 	foundryAgent := newFoundryAgent(t, server, foundryprovider.ModelDeployment("gpt-4o-mini"), foundryprovider.AgentConfig{
 		Config: agent.Config{Middlewares: []agent.Middleware{twice}},
 	})

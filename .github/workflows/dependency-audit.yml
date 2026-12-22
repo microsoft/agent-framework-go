@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   audit:
-    uses: microsoft/go-infra/.github/workflows/dependency-audit-target.yml@1af9ead692d686d0c32356b663d6addad02ccdd2
+    uses: microsoft/go-infra/.github/workflows/dependency-audit-target.yml@97443a0f1c62eaf6a5bc4eb2be16ae88aa34a473
     permissions:
       actions: read
       contents: read

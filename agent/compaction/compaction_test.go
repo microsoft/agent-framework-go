@@ -510,6 +510,8 @@ func TestDefaultToolCallFormatter_ResultTypes(t *testing.T) {
 		{name: "raw JSON null", result: json.RawMessage(`null`), want: "[Tool Calls]\nlookup:\n  - null"},
 		{name: "empty raw JSON", result: json.RawMessage{}, want: "[Tool Calls]\nlookup:"},
 		{name: "nil raw JSON", result: json.RawMessage(nil), want: "[Tool Calls]\nlookup:"},
+		{name: "absent result", result: nil, want: "[Tool Calls]\nlookup:"},
+		{name: "literal nil text", result: "<nil>", want: "[Tool Calls]\nlookup:\n  - <nil>"},
 		{name: "string", result: "shipped", want: "[Tool Calls]\nlookup:\n  - shipped"},
 		{name: "number", result: 42, want: "[Tool Calls]\nlookup:\n  - 42"},
 	} {
@@ -528,6 +530,8 @@ func TestDefaultToolCallFormatter_ResultTypes(t *testing.T) {
 							&message.FunctionResultContent{CallID: "call-1", Result: tc.result},
 						},
 					},
+					// A result with a matching call ID takes precedence even when empty.
+					textMessage(message.RoleTool, "unrelated fallback"),
 				},
 			}
 			if got := compaction.DefaultToolCallFormatter(group); got != tc.want {
@@ -1145,7 +1149,7 @@ func TestNewProvider_MiddlewarePassesThroughWithoutSession(t *testing.T) {
 			t.Error("downstream options changed")
 		}
 	}).AddText("done").Build()}
-	response, err := agent.ResponseStream(agent.ContextProviderMiddleware(provider).Run(runner.Run, t.Context(), messages, options...)).Collect()
+	response, err := agent.ResponseStream(agent.ContextProviderMiddleware(provider)(runner.Run, t.Context(), messages, options...)).Collect()
 	if err != nil {
 		t.Fatal(err)
 	}

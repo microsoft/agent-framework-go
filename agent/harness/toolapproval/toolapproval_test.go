@@ -20,10 +20,10 @@ import (
 	"github.com/microsoft/agent-framework-go/tool/functool"
 )
 
-func collectUpdates(t *testing.T, mw agent.Middleware, next agent.RunFunc, messages []*message.Message, opts ...agent.Option) []*agent.ResponseUpdate {
+func collectUpdates(t *testing.T, mw agent.Hooks, next agent.RunFunc, messages []*message.Message, opts ...agent.Option) []*agent.ResponseUpdate {
 	t.Helper()
 	var updates []*agent.ResponseUpdate
-	for u, err := range mw.Run(next, context.Background(), messages, opts...) {
+	for u, err := range mw.Agent(next, context.Background(), messages, opts...) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -91,7 +91,7 @@ func approvalPortInput(contents ...message.Content) []*message.Message {
 	return []*message.Message{{Role: message.RoleUser, Contents: contents}}
 }
 
-func approvalPortTurn(t *testing.T, mw agent.Middleware, inner *approvalPortInner, session *agent.Session, input []*message.Message, stream bool) ([]*agent.ResponseUpdate, *agent.Response) {
+func approvalPortTurn(t *testing.T, mw agent.Hooks, inner *approvalPortInner, session *agent.Session, input []*message.Message, stream bool) ([]*agent.ResponseUpdate, *agent.Response) {
 	t.Helper()
 	updates := collectUpdates(t, mw, inner.run, input, agent.WithSession(session), agent.Stream(stream))
 	response := new(agent.Response)
@@ -129,7 +129,7 @@ func establishApprovalPortRule(t *testing.T, session *agent.Session, request *me
 }
 
 func TestToolApprovalPort_Constructor_ValidInnerAgent_CreatesInstance(t *testing.T) {
-	if mw := toolapproval.New(toolapproval.Config{}); mw == nil {
+	if mw := toolapproval.New(toolapproval.Config{}); mw.Agent == nil {
 		t.Fatal("valid constructor returned nil")
 	}
 }
@@ -879,7 +879,7 @@ func TestToolApprovalPort_RunStreamingAsync_AbandonedStream_StillRecordsSurfaced
 	}}
 	mw := toolapproval.New(toolapproval.Config{MaxAutoApprovalIterations: new(1)})
 	var seen *message.ToolApprovalRequestContent
-	for update, err := range mw.Run(inner.run, t.Context(), approvalPortInput(&message.TextContent{Text: "go"}), agent.WithSession(session), agent.Stream(true)) {
+	for update, err := range mw.Agent(inner.run, t.Context(), approvalPortInput(&message.TextContent{Text: "go"}), agent.WithSession(session), agent.Stream(true)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -954,7 +954,7 @@ func TestToolApproval_StreamsNonApprovalBeforeInnerCompletes(t *testing.T) {
 
 	mw := toolapproval.New(toolapproval.Config{})
 	var updates []*agent.ResponseUpdate
-	for u, err := range mw.Run(next, context.Background(), []*message.Message{
+	for u, err := range mw.Agent(next, context.Background(), []*message.Message{
 		{Role: message.RoleUser, Contents: []message.Content{&message.TextContent{Text: "go"}}},
 	}) {
 		if err != nil {
@@ -1078,6 +1078,8 @@ func TestToolApproval_AutoApprovalRuleWithoutExplicitSessionThreadsImplicitSessi
 			createdSession = session
 			return nil
 		},
+	}, agent.Config{
+		ID: "test-agent", Name: "test-agent",
 		Middlewares: []agent.Middleware{toolapproval.New(toolapproval.Config{
 			AutoApprovalRules: []toolapproval.AutoApprovalRule{
 				autoApprovalRule(func(call *message.FunctionCallContent) (bool, error) {
@@ -1088,7 +1090,7 @@ func TestToolApproval_AutoApprovalRuleWithoutExplicitSessionThreadsImplicitSessi
 				}),
 			},
 		})},
-	}, agent.Config{ID: "test-agent", Name: "test-agent"})
+	})
 
 	resp, err := a.RunText(t.Context(), "go").Collect()
 	if err != nil {
@@ -1135,8 +1137,10 @@ func TestToolApproval_NoApprovalRequestWithoutExplicitSessionCreatesSingleImplic
 			createdSession = session
 			return nil
 		},
+	}, agent.Config{
+		ID: "test-agent", Name: "test-agent",
 		Middlewares: []agent.Middleware{toolapproval.New(toolapproval.Config{})},
-	}, agent.Config{ID: "test-agent", Name: "test-agent"})
+	})
 
 	resp, err := a.RunText(t.Context(), "go").Collect()
 	if err != nil {
@@ -1412,7 +1416,7 @@ func TestToolApproval_AlwaysApproveToolResponseRequiresInnerResponse(t *testing.
 	}
 
 	var gotErr error
-	for _, err := range toolapproval.New(toolapproval.Config{}).Run(next, context.Background(), []*message.Message{{
+	for _, err := range toolapproval.New(toolapproval.Config{}).Agent(next, context.Background(), []*message.Message{{
 		Role: message.RoleUser,
 		Contents: []message.Content{&message.AlwaysApproveToolApprovalResponseContent{
 			AlwaysApproveTool: true,
@@ -2356,7 +2360,7 @@ func TestToolApproval_AutoApprovalRule_ErrorFailsRun(t *testing.T) {
 	})
 
 	var gotErr error
-	for _, err := range mw.Run(runner.Run, context.Background(), []*message.Message{
+	for _, err := range mw.Agent(runner.Run, context.Background(), []*message.Message{
 		{Role: message.RoleUser, Contents: []message.Content{&message.TextContent{Text: "go"}}},
 	}) {
 		if err != nil {
@@ -2423,7 +2427,7 @@ func TestToolApproval_QueuedStandingRuleShortCircuitsAutoApprovalEvaluation(t *t
 	}
 
 	var turn2 []*agent.ResponseUpdate
-	for u, err := range mw.Run(runner.Run, context.Background(), []*message.Message{
+	for u, err := range mw.Agent(runner.Run, context.Background(), []*message.Message{
 		{Role: message.RoleUser, Contents: []message.Content{req.AlwaysApproveToolResponse()}},
 	}, opts...) {
 		if err != nil {
@@ -2620,7 +2624,7 @@ func TestToolApproval_BindsResponsesAfterIterationCap(t *testing.T) {
 			})
 			session := agenttest.CreateSession()
 			var approvals []message.Content
-			for update, err := range mw.Run(runner.Run, context.Background(), nil, agent.WithSession(session)) {
+			for update, err := range mw.Agent(runner.Run, context.Background(), nil, agent.WithSession(session)) {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
@@ -2659,7 +2663,7 @@ func TestToolApproval_MaxAutoApprovalIterationsBelowOneReturnsError(t *testing.T
 	}
 
 	var got error
-	for _, err := range mw.Run(next, context.Background(), []*message.Message{
+	for _, err := range mw.Agent(next, context.Background(), []*message.Message{
 		{Role: message.RoleUser, Contents: []message.Content{&message.TextContent{Text: "hi"}}},
 	}) {
 		if err != nil {

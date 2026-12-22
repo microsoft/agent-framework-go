@@ -28,8 +28,13 @@ func NewInMemoryManager() Manager {
 	return &inMemoryManager{}
 }
 
-// NewJSONManager creates a new instance of the [Manager]
-// that uses JSON serialization for checkpoint data.
+// NewJSONManager creates a [Manager] that stores checkpoint state as JSON.
+// A restored checkpoint contains executable workflow state, including queued
+// internal messages, outstanding requests, executor state, and tool-related state.
+//
+// A checkpoint can pass validation even if it came from an untrusted source
+// or was tampered with. Only restore checkpoints from stores you trust.
+// See the Security section in the package overview.
 func NewJSONManager(store Store[json.RawMessage]) Manager {
 	if store == nil {
 		panic("checkpoint: store cannot be nil")
@@ -46,6 +51,18 @@ type inMemoryManager struct {
 }
 
 func (s *inMemoryManager) internal() {}
+
+type inMemoryManagerJSON struct {
+	Store map[string]*checkpoint.SessionCache[*checkpoint.Checkpoint]
+}
+
+// MarshalJSON holds mu so a manager embedded in another workflow's checkpoint
+// state (such as a subworkflow's) is not encoded while it is being committed to.
+func (s *inMemoryManager) MarshalJSON() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return json.Marshal(inMemoryManagerJSON{Store: s.Store})
+}
 
 func (s *inMemoryManager) sessionStore(sessionID string) *checkpoint.SessionCache[*checkpoint.Checkpoint] {
 	if s.Store == nil {

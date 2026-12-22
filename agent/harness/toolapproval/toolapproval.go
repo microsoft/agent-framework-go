@@ -120,10 +120,10 @@ func saveState(opts []agent.Option, s state) {
 // New creates a tool-approval middleware that wraps agent runs with
 // human-in-the-loop approval management. Outside a queued approval batch,
 // unwrapped responses retain their positions in the caller's messages.
-func New(cfg Config) agent.Middleware {
-	return agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+func New(cfg Config) agent.Hooks {
+	return agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return run(cfg, next, ctx, messages, opts...)
-	})
+	}}
 }
 
 // Config configures tool-approval middleware behavior.
