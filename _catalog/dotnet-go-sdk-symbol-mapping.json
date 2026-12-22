@@ -15847,9 +15847,11 @@
             "experimental": "MAAI001"
           },
           "EnableSensitiveData": {
-            "go_symbols": [],
-            "status": "unmapped",
-            "note": "Go OpenTelemetry middleware has no raw message/tool-argument capture option or mutable sensitive-data property; its model-tracing config explicitly excludes raw payload capture."
+            "go_symbols": [
+              "provider/otelprovider.MiddlewareConfig.EnableSensitiveData"
+            ],
+            "status": "adapted",
+            "note": "Go sets the opt-in at middleware construction through the *bool MiddlewareConfig.EnableSensitiveData rather than a mutable property. Nil falls back to OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT (enabled only by case-insensitive \"true\", read when the middleware is created) and an explicit value overrides it. Raw messages, system instructions, and function-call arguments and results are added to agent, model, and tool spans. Later changes are not propagated; exact attribute JSON shape was not audited against .NET."
           }
         },
         "methods": {
@@ -15875,10 +15877,11 @@
             "go_symbols": [
               "provider/otelprovider.NewMiddleware",
               "provider/otelprovider.MiddlewareConfig.SourceName",
-              "provider/otelprovider.MiddlewareConfig.DisableModelTracing"
+              "provider/otelprovider.MiddlewareConfig.DisableModelTracing",
+              "provider/otelprovider.MiddlewareConfig.EnableSensitiveData"
             ],
             "status": "partial",
-            "note": "Compose run telemetry middleware and invert the auto-wire flag into DisableModelTracing. Go instruments supported model adapters, not arbitrary IChatClient stacks, and offers no sensitive-payload capture property.",
+            "note": "Compose run telemetry middleware and invert the auto-wire flag into DisableModelTracing. Go instruments supported model adapters, not arbitrary IChatClient stacks; sensitive-payload capture is configured separately through MiddlewareConfig.EnableSensitiveData.",
             "experimental": "MAAI001"
           }
         }
@@ -20300,8 +20303,8 @@
               "workflow.Executor.SetCrossRunShareable",
               "workflow.Executor.Bind"
             ],
-            "status": "adapted",
-            "note": "Register a typed result-returning Go function with an optional first *Context carrying cancellation, set policy fields, and bind explicitly."
+            "status": "partial",
+            "note": "Register a typed result-returning Go function with an optional first *Context carrying cancellation, set policy fields, and bind explicitly. Go advertises a shared binding and concurrent support only when CrossRunShareable is set; the upstream callable binding advertises non-shared and concurrent support regardless of threadsafe."
           },
           "BindAsExecutor<TInput, TOutput>(Func<TInput, CancellationToken, ValueTask<TOutput>>, string, ExecutorOptions, bool) -> ExecutorBinding": {
             "go": "workflow.NewExecutor(id, handler).SetCrossRunShareable(threadsafe).Bind()",
@@ -20424,8 +20427,8 @@
               "workflow.Executor.SetCrossRunShareable",
               "workflow.Executor.Bind"
             ],
-            "status": "adapted",
-            "note": "An error-returning Go handler replaces ValueTask and receives cancellation through its first *Context; configure policy fields before binding."
+            "status": "partial",
+            "note": "An error-returning Go handler replaces ValueTask and receives cancellation through its first *Context; configure policy fields before binding. Go advertises a shared binding and concurrent support only when CrossRunShareable is set; the upstream callable binding advertises non-shared and concurrent support regardless of threadsafe."
           },
           "BindAsExecutor<TInput>(Func<TInput, IWorkflowContext, CancellationToken, ValueTask>, string, ExecutorOptions?, bool) -> ExecutorBinding": {
             "go": "executor := workflow.NewExecutor(\"executor\", func(_ *workflow.Context, input string) error { return nil }); executor.CrossRunShareable = true; executor.Bind()",
