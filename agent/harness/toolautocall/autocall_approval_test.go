@@ -16,7 +16,6 @@ import (
 	"github.com/microsoft/agent-framework-go/agent/harness/toolautocall"
 	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/internal/messagetest"
-	"github.com/microsoft/agent-framework-go/internal/toolmiddleware"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/tool"
 	"github.com/microsoft/agent-framework-go/tool/functool"
@@ -44,7 +43,8 @@ func bypassPortRun(t *testing.T, stream bool, replies []*agent.ResponseUpdate, o
 	opts = append(opts, agent.Stream(stream))
 	var updates []*agent.ResponseUpdate
 	var response agent.Response
-	for update, err := range toolautocall.New(toolautocall.Config{}).Run(next, t.Context(), []*message.Message{message.NewText("Hello")}, opts...) {
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
+	for update, err := range runLoop(t.Context(), []*message.Message{message.NewText("Hello")}, opts...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,8 +124,8 @@ func TestFunctionInvoking_RevalidatesBypassedCalls(t *testing.T) {
 							opts = append(opts, agent.WithTool(current))
 						}
 					}
-					middleware := toolautocall.New(cfg)
-					response, err := agent.ResponseStream(middleware.Run(approvalBypassDone, t.Context(),
+					runLoop := toolautocall.New(cfg)(approvalBypassDone)
+					response, err := agent.ResponseStream(runLoop(t.Context(),
 						[]*message.Message{message.New(f.request.CreateResponse(false, ""))}, opts...,
 					)).Collect()
 					if err != nil {
@@ -153,7 +153,7 @@ func TestFunctionInvoking_RevalidatesBypassedCalls(t *testing.T) {
 					if !foundResult {
 						t.Fatal("pending safe call was left unanswered")
 					}
-					if _, err := agent.ResponseStream(middleware.Run(approvalBypassDone, t.Context(), nil, opts...)).Collect(); err != nil {
+					if _, err := agent.ResponseStream(runLoop(t.Context(), nil, opts...)).Collect(); err != nil {
 						t.Fatal(err)
 					}
 					if f.invocations != wantCalls {
@@ -199,8 +199,8 @@ func TestFunctionInvoking_RetainsBypassedCallsOnAbnormalCompletion(t *testing.T)
 						yield(nil, runErr)
 					}
 				}
-				middleware := toolautocall.New(toolautocall.Config{})
-				sequence := middleware.Run(next, ctx, []*message.Message{message.New(f.request.CreateResponse(false, ""))}, opts...)
+				buildLoop := toolautocall.New(toolautocall.Config{})
+				sequence := buildLoop(next)(ctx, []*message.Message{message.New(f.request.CreateResponse(false, ""))}, opts...)
 				if strings.HasPrefix(end, "stop") {
 					stopped := false
 					for update, err := range sequence {
@@ -236,7 +236,7 @@ func TestFunctionInvoking_RetainsBypassedCallsOnAbnormalCompletion(t *testing.T)
 				if f.invocations != wantCalls {
 					t.Fatalf("invocations before retry=%d, want %d", f.invocations, wantCalls)
 				}
-				response, err := agent.ResponseStream(middleware.Run(approvalBypassDone, t.Context(), nil, opts...)).Collect()
+				response, err := agent.ResponseStream(buildLoop(approvalBypassDone)(t.Context(), nil, opts...)).Collect()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -290,16 +290,16 @@ func TestFunctionInvoking_ConsumesBypassedCallsOnTermination(t *testing.T) {
 							}}, nil)
 						}
 					},
-					Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+					RunLoop: toolautocall.New(toolautocall.Config{}),
 				}, agent.Config{
 					HistoryProvider: agent.NewHistoryProvider(agent.HistoryProviderConfig{SourceID: "test"}),
-					FunctionMiddlewares: []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
-						result, err := next(ctx, invocation)
+					Middlewares: []agent.Middleware{agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+						result, err := next(ctx)
 						if invocation.CallID == targetCallID {
 							invocation.Terminate = true
 						}
 						return result, err
-					}},
+					}}},
 				})
 				if _, err := a.Run(t.Context(), []*message.Message{message.New(f.request.CreateResponse(false, ""))}, opts...).Collect(); err != nil {
 					t.Fatal(err)
@@ -418,8 +418,9 @@ func TestFunctionInvoking_SettledApprovalHistoryWithoutResponse(t *testing.T) {
 						yield(&agent.ResponseUpdate{Role: message.RoleAssistant, Contents: message.Contents{&message.TextContent{Text: "agent2 response"}}}, nil)
 					}
 				}
-				response, err := agent.ResponseStream(toolautocall.New(toolautocall.Config{}).Run(
-					next, t.Context(), input, agent.WithSession(&agent.Session{}), agent.Stream(stream),
+				runLoop := toolautocall.New(toolautocall.Config{})(next)
+				response, err := agent.ResponseStream(runLoop(
+					t.Context(), input, agent.WithSession(&agent.Session{}), agent.Stream(stream),
 				)).Collect()
 				if resultCallID == "different_call" {
 					if err == nil || calls != 0 {
@@ -465,22 +466,19 @@ func TestFunctionInvoking_InvocationIdentityAfterApproval(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var observedIDs []string
 			var toolCalls int
-			testTool := tool.ApprovalRequiredFunc(functool.MustNew(functool.Config{Name: "lookup"}, func(ctx context.Context, _ struct{}) (string, error) {
+			testTool := tool.ApprovalRequiredFunc(functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
 				toolCalls++
-				callID, ok := toolmiddleware.CallIDFromContext(ctx)
-				if !ok || callID != "call-1" {
-					t.Errorf("handler call ID = %q, %v; want call-1", callID, ok)
-				}
 				return "done", tc.toolErr
 			}))
-			observer := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+			observer := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 				observedIDs = append(observedIDs, invocation.CallID)
 				invocation.Terminate = tc.terminate
 				if tc.shortCircuit {
 					return "cached", nil
 				}
-				return next(ctx, invocation)
-			})
+				return next(ctx)
+			}}
+
 			var providerResumed bool
 			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().
 				AddFunctionCall("call-1", "lookup", `{}`).
@@ -493,8 +491,8 @@ func TestFunctionInvoking_InvocationIdentityAfterApproval(t *testing.T) {
 				tools = nil
 			}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(cfg)},
-			}, agent.Config{Tools: tools, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{observer}})
+				Run: runner.Run, RunLoop: toolautocall.New(cfg),
+			}, agent.Config{Tools: tools, Middlewares: []agent.Middleware{observer}})
 			session := &agent.Session{}
 			var request *message.ToolApprovalRequestContent
 			for update, err := range a.RunText(t.Context(), "start", agent.WithSession(session), agent.Stream(tc.stream)) {
@@ -599,7 +597,8 @@ func invokeAndAssertApprovalWithAgent(t *testing.T, next agent.RunFunc,
 
 	// Collect all streaming updates into messages
 	var updates []*agent.ResponseUpdate
-	for update, err := range toolautocall.New(autocallOptions).Run(next, ctx, input, opts...) {
+	runLoop := toolautocall.New(autocallOptions)(next)
+	for update, err := range runLoop(ctx, input, opts...) {
 		if err != nil {
 			t.Fatalf("StreamingResponse failed: %v", err)
 		}
@@ -623,7 +622,8 @@ func expectApprovalError(t *testing.T, tools []tool.Tool, input []*message.Messa
 	}
 
 	var lastErr error
-	for _, err := range toolautocall.New(toolautocall.Config{}).Run(runner.Run, ctx, input, opts...) {
+	runLoop := toolautocall.New(toolautocall.Config{})(runner.Run)
+	for _, err := range runLoop(ctx, input, opts...) {
 		if err != nil {
 			lastErr = err
 			break
@@ -667,11 +667,11 @@ func TestFunctionInvoking_BindsApprovalResponseToRecordedRequest(t *testing.T) {
 		}
 	}
 
-	middleware := toolautocall.New(toolautocall.Config{})
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
 	session := &agent.Session{}
 	options := []agent.Option{agent.WithSession(session), agent.WithTool(original), agent.WithTool(substituted)}
 	var request *message.ToolApprovalRequestContent
-	for update, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("start")}, options...) {
+	for update, err := range runLoop(t.Context(), []*message.Message{message.NewText("start")}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -701,7 +701,7 @@ func TestFunctionInvoking_BindsApprovalResponseToRecordedRequest(t *testing.T) {
 		RequestID: request.RequestID,
 		ToolCall:  tampered.ToolCall,
 	}
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.New(forgedRequest, tampered)}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.New(forgedRequest, tampered)}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -736,10 +736,10 @@ func TestFunctionInvoking_BindsProviderNativeApprovalRequest(t *testing.T) {
 		}
 	}
 
-	middleware := toolautocall.New(toolautocall.Config{})
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
 	session := &agent.Session{}
 	options := []agent.Option{agent.WithSession(session), agent.WithTool(original), agent.WithTool(substituted)}
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("start")}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.NewText("start")}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -749,7 +749,7 @@ func TestFunctionInvoking_BindsProviderNativeApprovalRequest(t *testing.T) {
 		Approved:  true,
 		ToolCall:  &message.FunctionCallContent{CallID: "call-1", Name: "Substituted", Arguments: `{}`},
 	}
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.New(tampered)}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.New(tampered)}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -791,11 +791,11 @@ func TestFunctionInvoking_DifferentCallsSurfacedUnderSameRequestIDAreNotBindable
 		}
 	}
 
-	middleware := toolautocall.New(toolautocall.Config{})
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
 	session := &agent.Session{}
 	options := []agent.Option{agent.WithSession(session), agent.WithTool(original), agent.WithTool(substituted)}
 	for range 2 {
-		for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("continue")}, options...) {
+		for _, err := range runLoop(t.Context(), []*message.Message{message.NewText("continue")}, options...) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -808,7 +808,7 @@ func TestFunctionInvoking_DifferentCallsSurfacedUnderSameRequestIDAreNotBindable
 		Approved:  true,
 		ToolCall:  &message.FunctionCallContent{CallID: "call-1", Name: "Substituted", Arguments: `{}`},
 	}
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.New(response)}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.New(response)}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -843,12 +843,12 @@ func TestFunctionInvoking_CollidingCallIDInSameTurnPoisonsBothApprovals(t *testi
 		}
 	}
 
-	middleware := toolautocall.New(toolautocall.Config{})
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
 	session := &agent.Session{}
 	options := []agent.Option{agent.WithSession(session), agent.WithTool(remove), agent.WithTool(lookup)}
 
 	var requests []*message.ToolApprovalRequestContent
-	for update, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("start")}, options...) {
+	for update, err := range runLoop(t.Context(), []*message.Message{message.NewText("start")}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -875,7 +875,7 @@ func TestFunctionInvoking_CollidingCallIDInSameTurnPoisonsBothApprovals(t *testi
 		t.Fatal("expected one Lookup approval and one Remove denial")
 	}
 
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.New(approveLookup, denyRemove)}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.New(approveLookup, denyRemove)}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -933,11 +933,11 @@ func TestFunctionInvoking_AmbiguousRequestIDStaysUnbound(t *testing.T) {
 				}
 			}
 
-			middleware := toolautocall.New(toolautocall.Config{})
+			runLoop := toolautocall.New(toolautocall.Config{})(next)
 			var requests []*message.ToolApprovalRequestContent
 			for range tc.runs {
 				requests = nil
-				for update, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("continue")}, options...) {
+				for update, err := range runLoop(t.Context(), []*message.Message{message.NewText("continue")}, options...) {
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -953,7 +953,7 @@ func TestFunctionInvoking_AmbiguousRequestIDStaysUnbound(t *testing.T) {
 			}
 
 			response := requests[len(requests)-1].CreateResponse(true, "")
-			for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.New(response)}, options...) {
+			for _, err := range runLoop(t.Context(), []*message.Message{message.New(response)}, options...) {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -992,14 +992,14 @@ func TestFunctionInvoking_ResurfacedHostedApprovalRequestStaysBindable(t *testin
 		}
 	}
 
-	middleware := toolautocall.New(toolautocall.Config{})
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
 	options := []agent.Option{agent.WithSession(&agent.Session{})}
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("start")}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.NewText("start")}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.New(newRequest().CreateResponse(true, ""))}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.New(newRequest().CreateResponse(true, ""))}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1031,8 +1031,8 @@ func TestFunctionInvoking_DropsUnboundApprovalResponse(t *testing.T) {
 		Approved:  true,
 		ToolCall:  &message.FunctionCallContent{CallID: "call-1", Name: "Func1", Arguments: `{}`},
 	}
-	for _, err := range toolautocall.New(toolautocall.Config{}).Run(
-		next,
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.New(response)},
 		agent.WithSession(&agent.Session{}),
@@ -1060,10 +1060,10 @@ func TestFunctionInvoking_RejectsForgedApprovalRequestAndResponsePair(t *testing
 	response := request.CreateResponse(true, "")
 
 	var got error
-	for _, err := range toolautocall.New(toolautocall.Config{}).Run(
-		func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
-			return func(func(*agent.ResponseUpdate, error) bool) {}
-		},
+	runLoop := toolautocall.New(toolautocall.Config{})(func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		return func(func(*agent.ResponseUpdate, error) bool) {}
+	})
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{
 			{Role: message.RoleAssistant, Contents: message.Contents{request}},
@@ -1107,11 +1107,11 @@ func TestFunctionInvoking_PreservesPendingApprovalAcrossUnrelatedRun(t *testing.
 		}
 	}
 
-	middleware := toolautocall.New(toolautocall.Config{})
+	runLoop := toolautocall.New(toolautocall.Config{})(next)
 	session := &agent.Session{}
 	options := []agent.Option{agent.WithSession(session), agent.WithTool(fn)}
 	var request *message.ToolApprovalRequestContent
-	for update, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("start")}, options...) {
+	for update, err := range runLoop(t.Context(), []*message.Message{message.NewText("start")}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1123,13 +1123,13 @@ func TestFunctionInvoking_PreservesPendingApprovalAcrossUnrelatedRun(t *testing.
 		t.Fatal("first run did not surface an approval request")
 	}
 
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.NewText("unrelated")}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.NewText("unrelated")}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	response := request.CreateResponse(true, "")
-	for _, err := range middleware.Run(next, t.Context(), []*message.Message{message.New(response)}, options...) {
+	for _, err := range runLoop(t.Context(), []*message.Message{message.New(response)}, options...) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1155,8 +1155,8 @@ func TestFunctionInvoking_CanDisableApprovalResponseBinding(t *testing.T) {
 		Approved:  true,
 		ToolCall:  &message.FunctionCallContent{CallID: "call-1", Name: "Func", Arguments: `{}`},
 	}
-	for _, err := range toolautocall.New(toolautocall.Config{DisableApprovalResponseBinding: true}).Run(
-		next,
+	runLoop := toolautocall.New(toolautocall.Config{DisableApprovalResponseBinding: true})(next)
+	for _, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.New(response)},
 		agent.WithSession(&agent.Session{}),
@@ -1183,8 +1183,8 @@ func TestFunctionInvoking_CanDisableApprovalNotRequiredBypassing(t *testing.T) {
 		}
 	}
 	var approvals int
-	for update, err := range toolautocall.New(toolautocall.Config{DisableApprovalNotRequiredFunctionBypassing: true}).Run(
-		next,
+	runLoop := toolautocall.New(toolautocall.Config{DisableApprovalNotRequiredFunctionBypassing: true})(next)
+	for update, err := range runLoop(
 		t.Context(),
 		[]*message.Message{message.NewText("start")},
 		agent.WithSession(&agent.Session{}),
@@ -1229,8 +1229,8 @@ func TestFunctionInvoking_ApprovedResultPrecedesTrailingMessageWithServiceManage
 			}}).
 			Build(),
 	}
-	for _, err := range toolautocall.New(toolautocall.Config{NewID: func() string { return "" }}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{NewID: func() string { return "" }})(runner.Run)
+	for _, err := range runLoop(
 		t.Context(),
 		input,
 		agent.WithServiceID("conversation-1"),
@@ -1250,8 +1250,8 @@ func TestFunctionInvoking_ApprovalWithProviderStateRetainsLocalHistory(t *testin
 			resumed = messages
 		}).AddText("done").Build()}
 	a := agent.New(agent.ProviderConfig{
-		Run:         runner.Run,
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{NewID: func() string { return "" }})},
+		Run:     runner.Run,
+		RunLoop: toolautocall.New(toolautocall.Config{NewID: func() string { return "" }}),
 	}, agent.Config{Tools: []tool.Tool{tool.ApprovalRequiredFunc(createFunc1())}})
 	session, err := a.CreateSession(t.Context())
 	if err != nil {
@@ -1319,8 +1319,8 @@ func TestFunctionInvoking_ApprovedCallAndResultPrecedeTrailingMessageWithClientM
 			}}).
 			Build(),
 	}
-	for _, err := range toolautocall.New(toolautocall.Config{NewID: func() string { return "" }}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{NewID: func() string { return "" }})(runner.Run)
+	for _, err := range runLoop(
 		t.Context(),
 		input,
 		agent.WithTool(tool.ApprovalRequiredFunc(createFunc1())),
@@ -1359,8 +1359,8 @@ func TestFunctionInvoking_ApprovedCallAndResultPrecedeResidualContentWithClientM
 			}}).
 			Build(),
 	}
-	for _, err := range toolautocall.New(toolautocall.Config{NewID: func() string { return "" }}).Run(
-		runner.Run,
+	runLoop := toolautocall.New(toolautocall.Config{NewID: func() string { return "" }})(runner.Run)
+	for _, err := range runLoop(
 		t.Context(),
 		input,
 		agent.WithTool(tool.ApprovalRequiredFunc(createFunc1())),
@@ -1851,6 +1851,46 @@ func TestFunctionInvoking_ApprovedApprovalResponsesFromSeparateFCCMessagesAreExe
 	invokeAndAssertApproval(t, tools, input, downstreamAgentOutput, expectedOutput, expectedDownstreamAgentInput, nil)
 }
 
+func TestFunctionInvoking_ApprovalHistoryWithMissingRequestMessage(t *testing.T) {
+	request := func(id string) *message.ToolApprovalRequestContent {
+		return &message.ToolApprovalRequestContent{
+			RequestID: "req-" + id,
+			ToolCall:  &message.FunctionCallContent{CallID: id, Name: "Func1"},
+		}
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			a, b, c := request("A"), request("B"), request("C")
+			original := &message.Message{ID: "original", Role: message.RoleAssistant, Contents: message.Contents{a, c}}
+			runner := &agenttest.Runner{Responses: agenttest.NewResponseBuilder().
+				Add(&agent.ResponseUpdate{MessageID: original.ID, Role: original.Role, Contents: original.Contents}).
+				Add(&agent.ResponseUpdate{MessageID: "omitted", Role: message.RoleAssistant, Contents: message.Contents{b}}).
+				NewTurn(expectedMessages(t,
+					&message.Message{ID: original.ID, Role: message.RoleAssistant, Contents: message.Contents{a.ToolCall, c.ToolCall}},
+					&message.Message{ID: "generated", Role: message.RoleAssistant, Contents: message.Contents{b.ToolCall}},
+					&message.Message{ID: "generated", Role: message.RoleTool, Contents: message.Contents{
+						&message.FunctionResultContent{CallID: "A", Result: "Result 1"},
+						&message.FunctionResultContent{CallID: "B", Result: "Result 1"},
+						&message.FunctionResultContent{CallID: "C", Result: "Result 1"},
+					}},
+				)).AddText("done").Build()}
+			run := toolautocall.New(toolautocall.Config{NewID: func() string { return "generated" }})(runner.Run)
+			opts := []agent.Option{agent.WithSession(new(agent.Session)), agent.WithTool(createFunc1()), agent.Stream(stream)}
+			if _, err := agent.ResponseStream(run(t.Context(), nil, opts...)).Collect(); err != nil {
+				t.Fatal(err)
+			}
+			input := []*message.Message{original, message.New(a.CreateResponse(true, ""), b.CreateResponse(true, ""), c.CreateResponse(true, ""))}
+			resp, err := agent.ResponseStream(run(t.Context(), input, opts...)).Collect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(resp.String(), "done") {
+				t.Fatal("resumed run did not reach the provider")
+			}
+		})
+	}
+}
+
 // TestFunctionInvoking_RejectedApprovalResponsesAreFailed tests that rejected approval responses fail with error messages
 func TestFunctionInvoking_RejectedApprovalResponsesAreFailed(t *testing.T) {
 	tools := []tool.Tool{
@@ -2216,13 +2256,13 @@ func TestFunctionInvoking_TerminationRetainsServiceConversation(t *testing.T) {
 					}
 				}
 				a := agent.New(agent.ProviderConfig{
-					Run: provider, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+					Run: provider, RunLoop: toolautocall.New(toolautocall.Config{}),
 				}, agent.Config{
 					Tools: []tool.Tool{fn},
-					FunctionMiddlewares: []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+					Middlewares: []agent.Middleware{agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 						invocation.Terminate = true
-						return next(ctx, invocation)
-					}},
+						return next(ctx)
+					}}},
 				})
 				session := &agent.Session{}
 				options := []agent.Option{agent.WithSession(session), agent.Stream(stream)}
@@ -2342,13 +2382,13 @@ func TestFunctionInvoking_BypassesSafeCallBesideApprovalRequiredCall(t *testing.
 						}
 						var invoked []string
 						a := agent.New(agent.ProviderConfig{
-							Run: next, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+							Run: next, RunLoop: toolautocall.New(toolautocall.Config{}),
 						}, agent.Config{
 							Tools: []tool.Tool{safe, dangerous},
-							FunctionMiddlewares: []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+							Middlewares: []agent.Middleware{agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 								invoked = append(invoked, invocation.CallID)
-								return next(ctx, invocation)
-							}},
+								return next(ctx)
+							}}},
 						})
 						session := &agent.Session{}
 						response, err := a.RunText(t.Context(), "start", agent.WithSession(session), agent.Stream(stream)).Collect()

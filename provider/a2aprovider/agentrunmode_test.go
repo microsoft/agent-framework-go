@@ -16,7 +16,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/microsoft/agent-framework-go/agent"
-	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/provider/a2aprovider"
 )
@@ -111,7 +110,7 @@ func TestResponseMode_DefaultMessage(t *testing.T) {
 		{name: "native/stream/immediate", native: true, streaming: true, immediate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			token := agenttest.NewContinuationToken(t, "inner-token")
+			token := "inner-token"
 			updates := []*agent.ResponseUpdate{
 				hostedUpdate("m1", "chunk 1"),
 				{ContinuationToken: token},
@@ -268,7 +267,7 @@ func TestResponseMode_ContinuationSkipsDynamicCallback(t *testing.T) {
 
 func TestResponseMode_MessageStreamAggregatesAllUpdates(t *testing.T) {
 	first := hostedUpdate("m1", "")
-	first.ContinuationToken = agenttest.NewContinuationToken(t, "inner-token")
+	first.ContinuationToken = "inner-token"
 	last := hostedUpdate("m1", "")
 	last.ContinuationToken = first.ContinuationToken
 	e := responseModeExecutor([]*agent.ResponseUpdate{first, hostedUpdate("m1", "chunk 1"), hostedUpdate("m1", "chunk 2"), last}, nil,
@@ -317,7 +316,7 @@ func TestResponseMode_MessageStreamNullMetadata(t *testing.T) {
 
 func TestResponseMode_TaskStream(t *testing.T) {
 	second := hostedUpdate("m1", "chunk 2")
-	second.ContinuationToken = agenttest.NewContinuationToken(t, "inner-token")
+	second.ContinuationToken = "inner-token"
 	e := responseModeExecutor([]*agent.ResponseUpdate{hostedUpdate("m1", "chunk 1"), second, hostedUpdate("m2", "chunk 3"), hostedUpdate("m2", "")}, nil,
 		a2aprovider.ExecutorConfig{AgentRunMode: a2aprovider.ReturnTask()})
 	events := collectStreamingEvents(t, directExecutorStream(t.Context(), e, hostedExecutorContext("task-1", "ctx")))
@@ -968,7 +967,7 @@ func TestResponseMode_NativeTaskReturnImmediately(t *testing.T) {
 		}
 	}()
 	updates := []*agent.ResponseUpdate{hostedUpdate("m1", "chunk 1"), hostedUpdate("m1", "chunk 2")}
-	updates[1].ContinuationToken = agenttest.NewContinuationToken(t, "inner-token")
+	updates[1].ContinuationToken = "inner-token"
 	gate := release
 	a := newHostedTestAgent(func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {

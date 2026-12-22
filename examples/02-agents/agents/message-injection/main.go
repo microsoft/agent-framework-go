@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/microsoft/agent-framework-go/agent"
@@ -22,17 +23,17 @@ var logger = demo.NewLogger(
 
 func main() {
 	ctx := context.Background()
-	var session *agent.Session
-	injection := &agent.MessageInjector{}
 
-	// The tool discovers a late-breaking shipping update and queues it for the
-	// same session, so the message-injection middleware sends it on the next
-	// provider call within this run.
+	// The tool queues a shipping update for the next model call in this session.
 	lookupOrderTool := functool.MustNew(functool.Config{
 		Name:        "lookup_order",
 		Description: "Look up the current status of an order by its ID",
-	}, func(_ context.Context, orderID string) (string, error) {
-		if err := injection.EnqueueMessages(session, message.NewText(
+	}, func(ctx context.Context, orderID string) (string, error) {
+		session, ok := agent.SessionFromContext(ctx)
+		if !ok {
+			return "", errors.New("lookup_order requires an agent session")
+		}
+		if err := session.EnqueueMessages(message.NewText(
 			fmt.Sprintf("Shipping update: order %s just shipped and is now out for delivery, expected today by 6pm.", orderID),
 		)); err != nil {
 			return "", err
@@ -51,17 +52,15 @@ func main() {
 		foundryprovider.AgentConfig{
 			Instructions: "You are a helpful order-status assistant. Use the lookup_order tool and report the latest status.",
 			Config: agent.Config{
-				MessageInjector: injection,
-				Middlewares: []agent.Middleware{
-					logger, // for logging agent interactions
-				},
-				Tools: []tool.Tool{lookupOrderTool},
+				EnableMessageInjection:                  true,
+				RequirePerServiceCallHistoryPersistence: true,
+				Middlewares:                             []agent.Middleware{logger},
+				Tools:                                   []tool.Tool{lookupOrderTool},
 			},
 		},
 	)
 
-	var err error
-	session, err = a.CreateSession(ctx)
+	session, err := a.CreateSession(ctx)
 	if err != nil {
 		demo.Panic(err)
 	}

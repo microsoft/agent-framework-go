@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -27,7 +28,8 @@ import (
 // *Session throughout a conversation; copies are only for marshaling.
 //
 // Methods support concurrent use after initialization by [Agent.CreateSession],
-// [Agent.Run], [Session.Set], [Session.SetServiceID], or successful JSON decoding.
+// [Agent.Run], [Session.Set], [Session.SetServiceID], [Session.EnqueueMessages],
+// or successful JSON decoding.
 // Initialize before sharing; read-modify-write sequences need separate synchronization.
 //
 // Marshaling takes a shallow snapshot; successful decoding replaces the state
@@ -42,6 +44,15 @@ type sessionState struct {
 	mu        sync.RWMutex
 	serviceID string
 	values    map[string]*stateValue
+}
+
+type sessionKey struct{}
+
+// SessionFromContext returns the active session in a function tool or its
+// middleware. It reports false when the function call has no session.
+func SessionFromContext(ctx context.Context) (*Session, bool) {
+	session, _ := ctx.Value(sessionKey{}).(*Session)
+	return session, session != nil
 }
 
 func (s *Session) initState() *sessionState {
@@ -95,11 +106,15 @@ func (s *Session) Set(key string, value any) {
 
 	state := s.initState()
 	state.mu.Lock()
-	if state.values == nil {
-		state.values = make(map[string]*stateValue)
-	}
-	state.values[key] = wrapped
+	state.setLocked(key, wrapped)
 	state.mu.Unlock()
+}
+
+func (s *sessionState) setLocked(key string, value *stateValue) {
+	if s.values == nil {
+		s.values = make(map[string]*stateValue)
+	}
+	s.values[key] = value
 }
 
 // Delete removes the value with the given key and reports whether it existed.

@@ -118,6 +118,24 @@ func TestProvide_ReturnsToolsAndInstructions(t *testing.T) {
 	}
 }
 
+func TestAddTodos_EmptyBatchEncodesAsArray(t *testing.T) {
+	_, opts, err := invokeProvider(todo.New(nil), t.Context(), nil, sessionOpts()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := todoTool(t, opts, "todos_add").Call(t.Context(), `{"todos":[]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(result) != "[]" {
+		t.Errorf("todos_add result = %s, want []", result)
+	}
+}
+
 // 2. AddTodos_CreatesSingleItem
 func TestAddTodos_CreatesSingleItem(t *testing.T) {
 	p := todo.New(nil)
@@ -672,6 +690,31 @@ func todoToolItems(t *testing.T, opts []agent.Option, name string) []todo.Item {
 	return items
 }
 
+func TestQueryTools_EmptyResultsEncodeAsArrays(t *testing.T) {
+	_, opts, err := invokeProvider(todo.New(nil), t.Context(), nil, sessionOpts()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEmpty := func(name string) {
+		t.Helper()
+		result, err := json.Marshal(todoToolItems(t, opts, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(result) != "[]" {
+			t.Errorf("%s result = %s, want []", name, result)
+		}
+	}
+
+	checkEmpty("todos_get_all")
+	checkEmpty("todos_get_remaining")
+	callTool(t, opts, "todos_add", `{"todos":[{"title":"Write tests"}]}`)
+	if n := callTool(t, opts, "todos_complete", `{"items":[{"id":1,"reason":"Done"}]}`); n != "1" {
+		t.Fatalf("completed %s items, want 1", n)
+	}
+	checkEmpty("todos_get_remaining")
+}
+
 func TestProvide_BuilderSnapshotMutationDoesNotAffectState(t *testing.T) {
 	var snapshot []todo.Item
 	p := todo.New(&todo.Options{TodoListMessageBuilder: func(items []todo.Item) string {
@@ -1110,5 +1153,25 @@ func TestTodo_ConcurrentSessionAccess_NoDataRace(t *testing.T) {
 		if e != nil {
 			t.Fatalf("concurrent todos_add failed: %v", e)
 		}
+	}
+}
+
+func TestStateKeys(t *testing.T) {
+	p := todo.New(nil)
+	opts := sessionOpts()
+	session := mustSession(t, opts)
+	_, outOpts, err := invokeProvider(p, t.Context(), newMessages("hi"), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callTool(t, outOpts, "todos_add", `{"todos":[{"title":"Buy milk"}]}`)
+
+	keys := p.StateKeys()
+	if len(keys) != 1 || keys[0] != "todoProviderState" {
+		t.Fatalf("StateKeys() = %v, want [todoProviderState]", keys)
+	}
+	keys[0] = "changed"
+	if !session.Delete(p.StateKeys()[0]) {
+		t.Fatal("reported key did not identify the provider's stored state")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,8 +18,8 @@ import (
 
 	"github.com/microsoft/agent-framework-go/agent"
 	"github.com/microsoft/agent-framework-go/agent/harness/toolautocall"
+	"github.com/microsoft/agent-framework-go/format"
 	"github.com/microsoft/agent-framework-go/format/jsonformat"
-	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/internal/messagetest"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/provider/openaiprovider"
@@ -29,12 +30,6 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
 )
-
-// continuationToken represents the structure of a continuation token for background responses
-type continuationToken struct {
-	ResponseID     string `json:"response_id"`
-	SequenceNumber int64  `json:"sequence_number"`
-}
 
 func TestResponsesToolModeNoneWithoutFrameworkToolsAndRawInputRemainsUnchanged(t *testing.T) {
 	bodyCh := make(chan []byte, 1)
@@ -3576,6 +3571,27 @@ func TestResponsesMCPServerApprovalMode(t *testing.T) {
 	}
 }
 
+func TestResponsesCodeInterpreterTool_SingleHostedFile(t *testing.T) {
+	const input = `{
+		"model":"gpt-4o-mini",
+		"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Analyze the file"}]}],
+		"tools":[{"type":"code_interpreter","container":{"type":"auto","file_ids":["file-123"]}}],
+		"include":["code_interpreter_call.outputs"]
+	}`
+	const output = `{"id":"resp_test","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[]}`
+	server := newTestResponsesServer(t, input, output)
+	defer server.Close()
+
+	_, err := newTestResponsesClient(server, "gpt-4o-mini").RunText(t.Context(), "Analyze the file",
+		agent.WithTool(&hostedtool.CodeInterpreter{Inputs: []message.Content{
+			&message.HostedFileContent{FileID: "file-123"},
+		}}),
+	).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResponsesCodeInterpreterTool_NonStreaming(t *testing.T) {
 	const input = `
             {
@@ -6504,22 +6520,31 @@ func TestResponsesToolCallResult_MultipleContentObjects_SerializesCorrectly(t *t
 	}
 }
 
-// newTestResponsesServerGET creates a test server for GET requests (polling)
-func newTestResponsesServerGET(t *testing.T, responseID string, output string) *httptest.Server {
+// A resume fixture first obtains its token from the same Responses agent. The
+// stream stops at the supplied sequence number rather than completing the run.
+func startResponseContinuation(t *testing.T, a *agent.Agent, session *agent.Session, stream bool, opts ...agent.Option) string {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// For polling, expect GET request to /v1/responses/{response_id}
-		if r.Method != http.MethodGet {
-			t.Errorf("expected GET method, got %s", r.Method)
+	opts = append(opts, agent.WithSession(session), agent.Stream(stream), agent.AllowBackgroundResponses(true))
+	for update, err := range a.RunText(t.Context(), "start", opts...) {
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(r.URL.Path, responseID) {
-			t.Errorf("expected path to contain %s, got %s", responseID, r.URL.Path)
+		if update.ContinuationToken != "" {
+			return update.ContinuationToken
 		}
+	}
+	t.Fatal("expected a continuation")
+	return ""
+}
+
+func writePendingResponse(w http.ResponseWriter, id string, seq int) {
+	if seq == 0 {
 		w.Header().Set("Content-Type", "application/json")
-		if _, err := io.WriteString(w, output); err != nil {
-			t.Fatalf("failed writing response: %v", err)
-		}
-	}))
+		_, _ = fmt.Fprintf(w, `{"id":%q,"object":"response","status":"queued","background":true,"output":[]}`, id)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = fmt.Fprintf(w, "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":%d,\"response\":{\"id\":%q,\"object\":\"response\",\"status\":\"in_progress\",\"background\":true}}\n\n", seq, id)
 }
 
 func TestResponsesConversationId_AsResponseId_NonStreaming(t *testing.T) {
@@ -7449,8 +7474,9 @@ func TestResponsesBackgroundResponses_FirstCall(t *testing.T) {
 		t.Errorf("expected 1 message (for continuation token), got %d", len(resp.Messages))
 	}
 
-	if resp.ContinuationToken == "" {
-		t.Fatal("expected ContinuationToken to be set")
+	var cursor map[string]string
+	if err := json.Unmarshal([]byte(resp.ContinuationToken), &cursor); err != nil || len(cursor) != 1 || cursor["response_id"] != resp.ID {
+		t.Fatalf("expected a polling cursor containing only the response ID, got %q", resp.ContinuationToken)
 	}
 	if got := session.ServiceID(); got != "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed7" {
 		t.Errorf("expected session ServiceID resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed7, got %s", got)
@@ -7467,6 +7493,207 @@ func TestResponsesBackgroundResponses_PollingCall_InProgress(t *testing.T) {
 
 func TestResponsesBackgroundResponses_PollingCall_Completed(t *testing.T) {
 	testResponsesBackgroundPolling(t, "completed")
+}
+
+func TestResponsesRejectsInvalidCursorBeforeRetrieval(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("invalid cursor reached the service")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	a := newTestResponsesClient(server, "test-model")
+	for _, cursor := range []string{
+		`not-json`,
+		`{"sequence_number":0}`,
+		`{"response_id":" ","sequence_number":0}`,
+		`{"response_id":"resp_pending","sequence_number":"bad"}`,
+		`{"response_id":"resp_pending","history_id":7}`,
+	} {
+		for _, stream := range []bool{false, true} {
+			_, err := a.Run(t.Context(), nil, agent.Stream(stream), agent.WithContinuationToken(cursor)).Collect()
+			if err == nil || !strings.Contains(err.Error(), "invalid Responses continuation token") {
+				t.Fatalf("stream=%t: unexpected error: %v", stream, err)
+			}
+		}
+	}
+}
+
+func TestResponsesRetrievalIgnoresCreateOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		getFields          string
+		sessionID          string
+		createConversation string
+		createLocal        bool
+		disableStore       bool
+		startPolling       bool
+		wantID             string
+	}{
+		{name: "local", getFields: `,"store":false`},
+		{name: "original store false without retrieval metadata", createLocal: true},
+		{name: "configured local without streaming checkpoint", disableStore: true, startPolling: true},
+		{name: "returned store overrides local", createLocal: true, getFields: `,"store":true`, wantID: "resp_pending"},
+		{name: "returned conversation", getFields: `,"store":true,"conversation":{"id":"conv_returned"}`, sessionID: "conv_existing", disableStore: true, wantID: "conv_returned"},
+		{name: "returned null conversation", createConversation: "conv_original", getFields: `,"conversation":null`, wantID: "resp_pending"},
+		{name: "existing conversation", sessionID: "conv_existing", wantID: "conv_existing"},
+		{name: "conversation on interrupted create", createConversation: "conv_create", wantID: "conv_create"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				var gets atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost {
+						if tc.startPolling {
+							writePendingResponse(w, "resp_pending", 0)
+							return
+						}
+						writePendingResponse(w, "resp_pending", -1)
+						return
+					}
+					gets.Add(1)
+					if r.Method != http.MethodGet || r.URL.Path != "/responses/resp_pending" {
+						t.Errorf("unexpected retrieval: %s %s", r.Method, r.URL)
+					}
+					response := `{"id":"resp_pending","object":"response","status":"completed","output":[{"type":"message","id":"msg_done","role":"assistant","content":[{"type":"output_text","text":"done"}]}]` + tc.getFields + `}`
+					if stream {
+						if tc.startPolling {
+							if r.URL.Query().Has("starting_after") {
+								t.Error("streaming from a polling token sent a stream position")
+							}
+						} else if got := r.URL.Query().Get("starting_after"); got != "-1" {
+							t.Errorf("starting_after = %q, want -1", got)
+						}
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_done\",\"delta\":\"done\"}\n\n")
+						_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3,\"response\":%s}\n\n", response)
+					} else {
+						if r.URL.Query().Has("starting_after") {
+							t.Error("polling sent a stream position")
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, response)
+					}
+				}))
+				defer server.Close()
+				a := openaiprovider.NewResponsesAgent(openai.NewClient(option.WithBaseURL(server.URL)), openaiprovider.AgentConfig{
+					Model: "test-model", DisableStoreOutput: tc.disableStore,
+				})
+				session := &agent.Session{}
+				session.SetServiceID(tc.sessionID)
+				var token string
+				if tc.startPolling {
+					pending, err := a.RunText(t.Context(), "start", agent.WithSession(session), agent.AllowBackgroundResponses(true)).Collect()
+					if err != nil {
+						t.Fatal(err)
+					}
+					token = pending.ContinuationToken
+				} else {
+					params := responses.ResponseNewParams{Store: openai.Bool(!tc.createLocal)}
+					if tc.createConversation != "" {
+						params.Conversation.OfString = openai.String(tc.createConversation)
+					}
+					token = startResponseContinuation(t, a, session, true, openaiprovider.ResponsesNewParams(params))
+					session = new(agent.Session)
+				}
+				response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(stream),
+					// Invalid for a POST, but irrelevant to a GET.
+					agent.WithResponseFormat(format.ResponseFormat{Kind: "json", Schema: "not an object"}),
+					openaiprovider.ResponsesNewParams(responses.ResponseNewParams{
+						Conversation: responses.ResponseNewParamsConversationUnion{OfString: openai.String("conv_unrelated")},
+						Store:        openai.Bool(tc.wantID == ""),
+					})).Collect()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gets.Load() != 1 || response.ID != "resp_pending" || response.String() != "done" || session.ServiceID() != tc.wantID {
+					t.Fatalf("GETs=%d, response=%q, text=%q, session=%q; want 1, resp_pending, done, %q", gets.Load(), response.ID, response.String(), session.ServiceID(), tc.wantID)
+				}
+				history, err := session.InMemoryHistory("")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.wantID == "" {
+					if (response.ConversationID != nil && *response.ConversationID != "") || len(history) == 0 || history[len(history)-1].String() != "done" {
+						t.Fatal("local resume did not retain the retrieved output")
+					}
+					if tc.startPolling {
+						if history[0].String() != "start" {
+							t.Fatal("completed initial poll did not retain its input")
+						}
+					} else if len(history) != 1 {
+						t.Fatalf("interrupted stream replayed its input into local history: %v", history)
+					}
+				} else if response.ConversationID == nil || *response.ConversationID != tc.wantID || len(history) != 0 {
+					t.Fatal("service-managed resume lost its history ID or wrote local history")
+				}
+			})
+		}
+	}
+}
+
+func TestResponsesContinuationCarriesHistoryAcrossSessions(t *testing.T) {
+	const id = "resp_pending"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			writePendingResponse(w, id, 0)
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/responses/"+id {
+			t.Errorf("unexpected retrieval: %s %s", r.Method, r.URL)
+		}
+		if r.URL.Query().Get("stream") != "true" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"queued"}`, id)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch after := r.URL.Query().Get("starting_after"); after {
+		case "":
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_1\",\"delta\":\"part\"}\n\n")
+		case "2":
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"status\":\"completed\"}}\n\n", id)
+		default:
+			t.Errorf("unexpected starting_after: %q", after)
+		}
+	}))
+	defer server.Close()
+
+	a := newTestResponsesClient(server, "test-model")
+	for _, tc := range []struct{ name, owner string }{{"response", id}, {"conversation", "conv_original"}, {"local", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := responses.ResponseNewParams{Store: openai.Bool(tc.owner != "")}
+			if tc.owner != "" && tc.owner != id {
+				params.Conversation.OfString = openai.String(tc.owner)
+			}
+			start := new(agent.Session)
+			start.SetServiceID("resp_previous")
+			token := startResponseContinuation(t, a, start, false, openaiprovider.ResponsesNewParams(params))
+			if start.Count() != 0 {
+				t.Error("issuing a token left pending state in the session")
+			}
+			var cursor map[string]any
+			if err := json.Unmarshal([]byte(token), &cursor); err != nil {
+				t.Fatal(err)
+			}
+			if hint, ok := cursor["history_id"]; ok != (tc.owner != id) || ok && hint != tc.owner {
+				t.Errorf("unexpected history hint for %q: %s", tc.owner, token)
+			}
+			for i, stream := range []bool{false, true, true} {
+				session := new(agent.Session)
+				resp, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(stream)).Collect()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := session.ServiceID(); got != tc.owner {
+					t.Fatalf("resume %d: history owner = %q, want %q", i, got, tc.owner)
+				}
+				token = resp.ContinuationToken
+				if (token != "") != (i < 2) {
+					t.Fatalf("resume %d: unexpected continuation token %q", i, token)
+				}
+			}
+		})
+	}
 }
 
 func testResponsesBackgroundPolling(t *testing.T, status string) {
@@ -7499,26 +7726,27 @@ func testResponsesBackgroundPolling(t *testing.T, status string) {
             }
             `
 
-	server := newTestResponsesServerGET(t, "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8", output)
+	const responseID = "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			writePendingResponse(w, responseID, 0)
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/responses/"+responseID {
+			t.Errorf("unexpected poll: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, output)
+	}))
 	defer server.Close()
 
 	a := newTestResponsesClient(server, "gpt-4o-mini")
-	// Create session with ConversationID to simulate a previous call (polling scenario)
-	session, err := a.CreateSession(t.Context(), agent.WithServiceID("resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Create continuation token
-	ct := continuationToken{
-		ResponseID:     "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8",
-		SequenceNumber: 0,
-	}
-	ctJSON, _ := json.Marshal(ct)
+	session := &agent.Session{}
+	token := startResponseContinuation(t, a, session, false)
 
 	resp, err := a.Run(
 		t.Context(), nil,
-		agent.WithContinuationToken(agenttest.NewContinuationToken(t, string(ctJSON))),
+		agent.WithContinuationToken(token),
 		agent.AllowBackgroundResponses(true),
 		agent.WithSession(session),
 	).Collect()
@@ -7551,6 +7779,90 @@ func testResponsesBackgroundPolling(t *testing.T, status string) {
 	}
 	if got := session.ServiceID(); got != "resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8" {
 		t.Errorf("expected session ServiceID resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8, got %s", got)
+	}
+}
+
+func TestResponsesBackgroundResponses_OptionalStreamPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name, sequence, wantAfter string
+		poll                      bool
+	}{
+		{name: "event without a position"},
+		{name: "event zero", sequence: `,"sequence_number":0`, wantAfter: "0"},
+		{name: "poll after a positioned event", sequence: `,"sequence_number":9`, poll: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "resp_pending"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.in_progress\"%s,\"response\":{\"id\":%q,\"status\":\"in_progress\"}}\n\n", tc.sequence, id)
+					return
+				}
+				if r.Method != http.MethodGet || r.URL.Path != "/responses/"+id {
+					t.Errorf("unexpected retrieval: %s %s", r.Method, r.URL)
+				}
+				q := r.URL.Query()
+				if q.Get("stream") != "true" {
+					if !tc.poll || q.Has("starting_after") {
+						t.Errorf("unexpected poll: %s", r.URL)
+					}
+					writePendingResponse(w, id, 0)
+					return
+				}
+				if q.Has("starting_after") != (tc.wantAfter != "") || q.Get("starting_after") != tc.wantAfter {
+					t.Errorf("stream query = %s, want starting_after %q (empty means omitted)", r.URL.RawQuery, tc.wantAfter)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"sequence_number\":10,\"response\":{\"id\":%q,\"status\":\"completed\"}}\n\n", id)
+			}))
+			defer server.Close()
+
+			a, session := newTestResponsesClient(server, "test-model"), &agent.Session{}
+			token := startResponseContinuation(t, a, session, true)
+			if tc.poll {
+				response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token)).Collect()
+				if err != nil || response.ContinuationToken == "" {
+					t.Fatalf("expected a pending polling response, err = %v", err)
+				}
+				token = response.ContinuationToken
+			}
+			response, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+			if err != nil || response.ID != id || response.ContinuationToken != "" {
+				t.Fatalf("expected completed response %s, err = %v", id, err)
+			}
+		})
+	}
+}
+
+func TestResponsesBackgroundResponses_ContinuationFollowsStreamStatus(t *testing.T) {
+	const output = `data: {"type":"response.output_text.delta","sequence_number":0,"item_id":"msg_1","delta":"early "}
+
+data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_done","status":"completed"}}
+
+data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_1","delta":"text"}
+
+data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_done","status":"completed"}}
+
+`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, output)
+	}))
+	defer server.Close()
+	a := newTestResponsesClient(server, "test-model")
+	var text strings.Builder
+	for update, err := range a.RunText(t.Context(), "start", agent.WithSession(&agent.Session{}), agent.AllowBackgroundResponses(true), agent.Stream(true)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if update.ContinuationToken != "" {
+			t.Errorf("got a continuation without a pending response (response ID %q)", update.ResponseID)
+		}
+		text.WriteString(update.String())
+	}
+	if got := text.String(); got != "early text" {
+		t.Errorf("streamed text = %q, want %q", got, "early text")
 	}
 }
 
@@ -7714,6 +8026,10 @@ data: {"type":"response.completed","sequence_number":17,"response":{"truncation"
 
 	// Create server that expects GET request to resume stream
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			writePendingResponse(w, "resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b", 9)
+			return
+		}
 		if r.Method != http.MethodGet {
 			t.Errorf("expected GET request, got %s", r.Method)
 		}
@@ -7732,12 +8048,14 @@ data: {"type":"response.completed","sequence_number":17,"response":{"truncation"
 
 	a := newTestResponsesClient(server, "gpt-4o-2024-08-06")
 
-	// Emulating resumption of the stream after receiving the first 9 updates that provided the text "Hello! How can I"
-	token := agenttest.NewContinuationToken(t, `{"response_id":"resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b","sequence_number":9}`)
-
-	// Create session with ConversationID to allow continuation
-	session, err := a.CreateSession(t.Context(), agent.WithServiceID("resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b"))
+	session := &agent.Session{}
+	token := startResponseContinuation(t, a, session, true)
+	data, err := json.Marshal(session)
 	if err != nil {
+		t.Fatal(err)
+	}
+	session = &agent.Session{}
+	if err := json.Unmarshal(data, session); err != nil {
 		t.Fatal(err)
 	}
 
@@ -7781,8 +8099,8 @@ data: {"type":"response.completed","sequence_number":17,"response":{"truncation"
 		if update.ResponseID != "resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b" {
 			t.Errorf("update %d: expected ResponseID resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b, got %s", i, update.ResponseID)
 		}
-		if update.ConversationID == nil || *update.ConversationID != "resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b" {
-			t.Errorf("update %d: resumed conversation ID = %v, want resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b", i, update.ConversationID)
+		if update.ConversationID == nil || *update.ConversationID != update.ResponseID {
+			t.Errorf("update %d: resumed conversation ID = %v, want %s", i, update.ConversationID, update.ResponseID)
 		}
 
 		// Verify continuation tokens for all but last update
@@ -7804,7 +8122,7 @@ func TestResponsesGetContinuationToken_WithMessages_ThrowsException(t *testing.T
 	defer server.Close()
 
 	a := newTestResponsesClient(server, "gpt-4o-mini")
-	token := agenttest.NewContinuationToken(t, `{"response_id":"resp_123","sequence_number":0}`)
+	token := `{"response_id":"resp_123","sequence_number":0}`
 
 	// Attempt to use continuation token with messages should error
 	_, err := a.RunText(
@@ -7830,7 +8148,7 @@ func TestResponsesBackgroundResponses_PollingCall_WithMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	token := agenttest.NewContinuationToken(t, `{"response_id":"resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8","sequence_number":0}`)
+	token := `{"response_id":"resp_68d3d2c9ef7c8195863e4e2b2ec226a205007262ecbbfed8","sequence_number":0}`
 
 	// A try to update a background response with new messages should fail
 	_, err = a.RunText(
@@ -7858,7 +8176,7 @@ func TestResponsesBackgroundResponses_StreamResumption_WithMessages(t *testing.T
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	token := agenttest.NewContinuationToken(t, `{"response_id":"resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b","sequence_number":9}`)
+	token := `{"response_id":"resp_68d40dc671a0819cb0ee920078333451029e611c3cc4a34b","sequence_number":9}`
 
 	// Attempt to resume stream with messages should fail
 	for _, err := range a.RunText(t.Context(), "Please book a hotel for me",
@@ -8210,6 +8528,10 @@ data: {"type":"response.` + tc.status + `","sequence_number":3,"response":{"id":
 `)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if request.resume {
+						if r.Method == http.MethodPost {
+							writePendingResponse(w, "resp_metadata", 1)
+							return
+						}
 						if r.Method != http.MethodGet || r.URL.Path != "/responses/resp_metadata" || r.URL.Query().Get("starting_after") != "1" {
 							t.Errorf("unexpected resumption request: %s %s", r.Method, r.URL)
 						}
@@ -8236,7 +8558,7 @@ data: {"type":"response.` + tc.status + `","sequence_number":3,"response":{"id":
 				opts := []agent.Option{agent.Stream(true), agent.AllowBackgroundResponses(true), agent.WithSession(session)}
 				messages := []*message.Message{message.NewText("hello")}
 				if request.resume {
-					opts = append(opts, agent.WithContinuationToken(agenttest.NewContinuationToken(t, `{"response_id":"resp_metadata","sequence_number":1}`)))
+					opts = append(opts, agent.WithContinuationToken(startResponseContinuation(t, a, session, true)))
 					messages = nil
 				}
 				var response agent.Response
@@ -8279,15 +8601,6 @@ data: {"type":"response.` + tc.status + `","sequence_number":3,"response":{"id":
 					if usage := response.Usage(); usage.InputTokenCount != 2 || usage.OutputTokenCount != 3 || usage.TotalTokenCount != 5 {
 						t.Errorf("usage = %+v, want the completed response's token counts", usage)
 					}
-				case "incomplete":
-					token := agenttest.DecodeContinuationToken(t, response.ContinuationToken)
-					var inner continuationToken
-					if err := json.Unmarshal([]byte(token.InnerToken), &inner); err != nil {
-						t.Fatal(err)
-					}
-					if inner.ResponseID != "resp_metadata" || inner.SequenceNumber != 3 {
-						t.Errorf("continuation token = %+v, want the incomplete response position", inner)
-					}
 				case "failed":
 					failure, ok := response.AdditionalProperties["Error"].(responses.ResponseError)
 					if !ok || failure.Code != "server_error" || failure.Message != "Failed after producing text" {
@@ -8303,7 +8616,7 @@ data: {"type":"response.` + tc.status + `","sequence_number":3,"response":{"id":
 						t.Errorf("error content = %+v, want the provider's failure", errorContent)
 					}
 				}
-				if tc.status != "incomplete" && response.ContinuationToken != "" {
+				if terminal.ContinuationToken != "" || response.ContinuationToken != "" {
 					t.Error("terminal response did not clear its continuation token")
 				}
 			})

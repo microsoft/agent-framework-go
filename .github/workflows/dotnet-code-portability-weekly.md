@@ -9,7 +9,8 @@ network:
       - defaults
       - go
 on:
-   schedule: weekly on monday
+   schedule:
+   - cron: "24 23 * * 1"
    workflow_dispatch:
 checkout:
    fetch-depth: 0
@@ -56,13 +57,14 @@ tools:
    github:
       toolsets: [context, repos, issues, pull_requests]
 safe-outputs:
-   github-app:
-      client-id: Iv23liUO5H4lTSrArWgE
-      private-key: ${{ secrets.GHMANAGER_GITHUBAPP_MICROSOFT_AGENT_FRAMEWORK_FOR_GO_PRIVATE_KEY_PEM }}
+   github-token: ${{ secrets.GITHUB_TOKEN }}
    max-patch-size: 4096
    noop:
       report-as-issue: false
    create-pull-request:
+      github-app:
+         client-id: Iv23liUO5H4lTSrArWgE
+         private-key: ${{ secrets.GHMANAGER_GITHUBAPP_MICROSOFT_AGENT_FRAMEWORK_FOR_GO_PRIVATE_KEY_PEM }}
       max: 1
       title-prefix: "[dotnet-code] "
       draft: true

@@ -118,6 +118,12 @@ func New(opts *Options) *Provider {
 	return p
 }
 
+// StateKeys returns the session-state keys owned by the provider.
+// The returned slice belongs to the caller.
+func (p *Provider) StateKeys() []string {
+	return []string{stateKey}
+}
+
 // Invoking implements agent.ContextProvider by delegating to the wrapped provider, applying this provider's context/instructions to the invocation.
 func (p *Provider) Invoking(ctx context.Context, invoking agent.InvokingContext) ([]*message.Message, []agent.Option, error) {
 	return p.provider.Invoking(ctx, invoking)
@@ -249,7 +255,7 @@ func (p *Provider) createTools(session *agent.Session) []tool.FuncTool {
 			mu.Lock()
 			defer mu.Unlock()
 			st := p.loadState(session)
-			var created []Item
+			created := make([]Item, 0, len(input))
 			for _, in := range input {
 				item := Item{
 					ID:    st.NextID,
@@ -334,7 +340,7 @@ func (p *Provider) createTools(session *agent.Session) []tool.FuncTool {
 			Description: "Retrieve the list of incomplete todo items.",
 		},
 		func(ctx context.Context, _ struct{}) ([]Item, error) {
-			return p.RemainingTodos(session), nil
+			return queryResult(p.RemainingTodos(session)), nil
 		},
 	)
 
@@ -344,11 +350,19 @@ func (p *Provider) createTools(session *agent.Session) []tool.FuncTool {
 			Description: "Retrieve the full list of todo items, both complete and incomplete.",
 		},
 		func(ctx context.Context, _ struct{}) ([]Item, error) {
-			return p.AllTodos(session), nil
+			return queryResult(p.AllTodos(session)), nil
 		},
 	)
 
 	return []tool.FuncTool{addTool, completeTool, removeTool, getRemainingTool, getAllTool}
+}
+
+// queryResult keeps empty tool results encoded as JSON arrays.
+func queryResult(items []Item) []Item {
+	if items == nil {
+		return []Item{}
+	}
+	return items
 }
 
 func remainingItems(items []Item) []Item {

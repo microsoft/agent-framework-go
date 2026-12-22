@@ -374,12 +374,12 @@ func TestHeaderlessNestedRunDoesNotInheritClientHeaders(t *testing.T) {
 	nested := newFoundryAgent(t, server, foundryprovider.ModelDeployment("gpt-4o-mini"), foundryprovider.AgentConfig{})
 	outer := newFoundryAgent(t, server, foundryprovider.ModelDeployment("gpt-4o-mini"), foundryprovider.AgentConfig{
 		Config: agent.Config{Middlewares: []agent.Middleware{
-			agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 				if _, err := nested.RunText(ctx, "nested").Collect(); err != nil {
 					t.Errorf("nested RunText error = %v", err)
 				}
 				return next(ctx, messages, options...)
-			}),
+			}},
 		}},
 	})
 	if _, err := outer.RunText(t.Context(), "outer", foundryprovider.WithClientHeader("x-client-end-user-id", "alice")).Collect(); err != nil {
