@@ -9,7 +9,7 @@ require (
 	github.com/a2aproject/a2a-go/v2 v2.9.0
 	github.com/ag-ui-protocol/ag-ui/sdks/community/go v0.0.0-20260312103001-8e7ab1df34c8
 	github.com/anthropics/anthropic-sdk-go v1.84.0
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/github/copilot-sdk/go v1.0.35
 	github.com/gofrs/flock v0.13.2
 	github.com/google/jsonschema-go v0.4.4
@@ -25,7 +25,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	golang.org/x/sync v0.25.0
-	google.golang.org/genai v1.82.0
+	google.golang.org/genai v1.85.0
 )
 
 require (
