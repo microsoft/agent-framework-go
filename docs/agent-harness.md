@@ -81,7 +81,7 @@ All component-disable flags default to `false`.
 | Tool-approval middleware | Standing approvals and auto-approval rules enabled | Set `ToolApproval` to `toolapproval.Config`, or set `DisableToolApproval`. Disabling this middleware does not remove approval requirements from tools. |
 | History | In-memory history, persisted per model call | Supply `agent.Config.HistoryProvider`. The harness enables `RequirePerServiceCallHistoryPersistence`. |
 | History conflicts | Warning and throwing disabled; the core agent's history-clearing default is unchanged | Explicit `WarnOnHistoryProviderConflict`, `ThrowOnHistoryProviderConflict`, and `ClearOnHistoryProviderConflict` settings are retained. |
-| Message injection | A new `agent.MessageInjector` per configured agent | Supply `agent.Config.MessageInjector`. Enqueue messages through the injector on the returned configuration. |
+| Message injection | `EnableMessageInjection` is `true` | Set it to `false` on the returned `agent.Config` to leave session messages queued. |
 | Tracing | Agent, tool, and supported model-adapter spans using the global OpenTelemetry providers | Set `OpenTelemetry.SourceName`, set `OpenTelemetry.DisableModelTracing` for agent/tool-only tracing, or set `DisableOpenTelemetry` to omit harness tracing entirely. |
 
 `WorkingDirectory` defaults to the current directory and is resolved when
@@ -109,8 +109,9 @@ Do not add a second `toolautocall` middleware around the harness.
 Use the provider configuration's `ToolAutoCall` field for an optional
 [`toolautocall.Config`](../agent/harness/toolautocall/autocall.go):
 
-- `MaximumIterationsPerRequest` defaults to 40 when nil. In Go, an explicit zero
-  disables automatic invocation.
+- `MaximumIterationsPerRequest` defaults to 40 when nil. At a positive limit,
+  the final provider request omits schema-tool declarations but preserves other
+  tools and provider-specific options. An explicit zero disables automatic invocation.
 - `DisableApprovalResponseBinding` defaults to `false`.
 - `DisableApprovalNotRequiredFunctionBypassing` defaults to `false`.
 
@@ -134,6 +135,14 @@ cancellation, and early stream termination preserve it for retry.
 Providers can advertise [`tool.SchemaTool`](../tool/tool.go) implementations
 without a [`tool.FuncTool`](../tool/tool.go) implementation. Automatic invocation
 returns these declaration-only calls to the application for execution.
+
+Register function tools on the agent, in run options, or from an agent hook or
+context provider. With automatic invocation enabled, a provider hook can omit
+function declarations from a request or add hosted tools. Adding or replacing a
+function declaration returns an error before the provider is called. This
+includes advertising a function registered only in `AdditionalTools`. Omitting
+a declaration does not prevent autocall from executing the function if the
+provider requests it.
 
 Function-invocation middleware can set
 [`FunctionInvocationContext.Terminate`](../agent/middleware.go) to return tool
@@ -169,13 +178,40 @@ only to the individual model call, and run the outer loop with `agent.Stream(tru
 Applying the non-streaming option outside the tool loop also enables buffering.
 The normal non-streaming default is unchanged.
 
+### Resuming a background response
+
+Pass the last nonempty token unchanged to [`agent.WithContinuationToken`](../agent/options.go)
+with no input messages. Poll for completion, or use [`agent.Stream(true)`](../agent/options.go)
+to resume streaming.
+
+A token resumes the operation, not the local transcript. If a stream delivers
+`Hel` before it stops and the provider sends only `lo` on resume, the caller
+and its history and context providers see `lo`, not `Hello`. If you need the
+full turn, save the input and updates as they arrive. Some providers replay
+earlier output on resume.
+
+Persisted tokens from Go's previous transcript-wrapping format are not supported.
+
 ### Injected messages and external history
 
-The harness enables per-service-call history persistence. When configuring an
-agent directly, enable `RequirePerServiceCallHistoryPersistence` to retain
-injected messages across stateless model calls. The configured history provider
-can use SQLite or another external store; session-backed in-memory history is
-not required.
+The harness enables message injection. For a plain agent, set
+[`agent.Config.EnableMessageInjection`](../agent/agent.go) to `true`.
+Queue a message with `session.EnqueueMessages(message.NewText("Use the updated address."))`.
+Inside a function tool, use [`agent.SessionFromContext(ctx)`](../agent/session.go)
+to get the current session instead of capturing one. `session.PendingMessages()`
+returns a snapshot; undelivered messages survive session serialization.
+
+Polling or resuming a response leaves queued messages for the next call that
+accepts new input. Queuing a message does not interrupt the current call. If the
+response requests tool execution or approval, the message waits so the tool
+result goes first. Otherwise the agent makes a follow-up call in the same run.
+Streaming yields updates from each call; non-streaming returns the final reply
+with combined usage.
+
+The harness also enables per-service-call history persistence. When configuring
+an agent directly, enable `RequirePerServiceCallHistoryPersistence` to retain
+injected messages and earlier replies across stateless model calls. The history
+provider can use SQLite or another external store; in-memory history is not required.
 
 Use [`agent.NewHistoryProvider`](../agent/history.go) with `Provide` returning
 only stored history and `Store` saving the new request and response messages:
@@ -187,7 +223,7 @@ cfg := agent.Config{
 		Provide:  loadHistory,
 		Store:    storeMessages,
 	}),
-	MessageInjector:                         &agent.MessageInjector{},
+	EnableMessageInjection:                  true,
 	RequirePerServiceCallHistoryPersistence: true,
 }
 ```
@@ -212,6 +248,45 @@ configuration; they are not equivalent to a locally composed model-client harnes
 Call `AgentConfig` once on each unconfigured `agent.Config`. It preserves caller
 identity, logger, function middleware, tools, history, and explicit conflict
 settings. It does not mutate the caller's input slices.
+
+`Config.Middlewares` and `agent.WithMiddleware` both accept `agent.Hooks`.
+Choose the scope you need: `Agent` wraps the whole run, `Provider` wraps each
+call the agent makes to the provider, and `Function` wraps execution of a local
+function tool. A type can also implement `agent.Middleware` to supply its own hooks:
+
+```go
+func (t *Tracer) Hooks() agent.Hooks {
+	return agent.Hooks{Provider: t.TraceProvider, Function: t.TraceTool}
+}
+```
+
+Given a `*Tracer` and a logging function:
+
+```go
+cfg := agent.Config{Middlewares: []agent.Middleware{agent.Hooks{Agent: logRun}}}
+a := agent.New(provider, cfg)
+response, err := a.RunText(ctx, "Look it up", agent.WithMiddleware(tracer)).Collect()
+```
+
+Within each scope, earlier registrations wrap later ones: configured hooks run
+outermost, followed by hooks from run options, then hooks from context providers.
+Context providers in `Config.ContextProviders` can contribute provider and
+function hooks on both new and resumed runs. If you use `ContextProviderMiddleware`
+in `Hooks.Provider`, it can enrich requests and observe responses, but contributing
+hooks there returns an error. In a function hook, call `next(ctx)` to continue
+or return a result to handle the call yourself.
+
+When migrating, wrap callbacks from `Config.FunctionMiddlewares` in
+`agent.Hooks{Function: callback}`, change `next(ctx, invocation)` to `next(ctx)`,
+and move them into `Config.Middlewares`.
+For an existing agent-run method, use `agent.Hooks{Agent: logger.Run}`.
+
+[`otelprovider.NewMiddleware`](../provider/otelprovider/otel.go) traces tools
+through its `Function` hook, including tools executed by a provider such as
+Copilot. Register it before a hook that can short-circuit if those calls should
+also produce spans. In place of `toolautocall.Config.Tracer` or
+`toolautocall.WithTracer`, register `agent.Hooks{Function: hooks.Function}`
+for tool-only tracing, where `hooks` is the value returned by `otelprovider.NewMiddleware`.
 
 - Caller agent middleware remains outermost. Harness usage tracking, approval,
   and tracing middleware run inside it.

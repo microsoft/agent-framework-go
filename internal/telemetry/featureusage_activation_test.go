@@ -48,7 +48,6 @@ import (
 	"github.com/microsoft/agent-framework-go/agent/skills/mcpskills"
 	"github.com/microsoft/agent-framework-go/agent/textsearch"
 	"github.com/microsoft/agent-framework-go/embedding"
-	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/internal/telemetry"
 	"github.com/microsoft/agent-framework-go/message"
 	"github.com/microsoft/agent-framework-go/provider/a2aprovider"
@@ -764,26 +763,33 @@ func runFeatureActivation(t *testing.T, name string) {
 	case "agent-mode":
 		p := agentmode.New(agentmode.Config{})
 		activate = func() error { _, _, err := p.Invoking(ctx, invoking); return err }
-	case "tool-auto-call", "tool-auto-call-disabled", "tool-auto-call-invalid", "tool-approval", "loop", "loop-invalid":
-		var middleware agent.Middleware
+	case "tool-auto-call", "tool-auto-call-disabled", "tool-auto-call-invalid":
+		var cfg toolautocall.Config
 		switch name {
-		case "tool-auto-call":
-			middleware = toolautocall.New(toolautocall.Config{})
 		case "tool-auto-call-disabled":
-			middleware = toolautocall.New(toolautocall.Config{MaximumIterationsPerRequest: new(0)})
+			cfg.MaximumIterationsPerRequest = new(0)
 		case "tool-auto-call-invalid":
-			middleware = toolautocall.New(toolautocall.Config{MaximumConsecutiveErrorsPerRequest: new(-1)})
+			cfg.MaximumConsecutiveErrorsPerRequest = new(-1)
+		}
+		run := toolautocall.New(cfg)(activationRun)
+		activate = func() error {
+			_, err := agent.ResponseStream(run(ctx, invoking.Messages, invoking.Options...)).Collect()
+			return err
+		}
+	case "tool-approval", "loop", "loop-invalid":
+		var middleware agent.RunHook
+		switch name {
 		case "tool-approval":
-			middleware = toolapproval.New(toolapproval.Config{})
+			middleware = toolapproval.New(toolapproval.Config{}).Agent
 		case "loop":
 			middleware = loop.New(loop.Config{Evaluators: []loop.Evaluator{
 				loop.EvaluatorFunc(func(context.Context, *loop.Context) (loop.Evaluation, error) { return loop.Stop(), nil }),
-			}})
+			}}).Agent
 		case "loop-invalid":
-			middleware = loop.New(loop.Config{})
+			middleware = loop.New(loop.Config{}).Agent
 		}
 		activate = func() error {
-			_, err := agent.ResponseStream(middleware.Run(activationRun, ctx, invoking.Messages, invoking.Options...)).Collect()
+			_, err := agent.ResponseStream(middleware(activationRun, ctx, invoking.Messages, invoking.Options...)).Collect()
 			return err
 		}
 	case "workflow", "workflow-invalid":
@@ -1388,7 +1394,7 @@ func runAdapterActivation(t *testing.T, name string) {
 	}
 	assertNoFeatureUsage(t)
 	if name == "openai-continuation" {
-		continuation := agenttest.NewContinuationToken(t, `{"response_id":"resp_test"}`)
+		continuation := `{"response_id":"resp_test"}`
 		if _, err := a.Run(t.Context(), nil, agent.WithContinuationToken(continuation)).Collect(); err != nil {
 			t.Fatal(err)
 		}

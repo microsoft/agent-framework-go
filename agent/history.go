@@ -382,14 +382,10 @@ func (a *Agent) persistServiceCallHistory(next RunFunc, ctx context.Context, mes
 		var response Response
 		var runErr error
 		var stopped bool
-		var continuationObserved bool
 		for update, err := range next(ctx, messagesForService, options...) {
 			if err != nil {
 				runErr = err
 				break
-			}
-			if update != nil && update.ContinuationToken != "" {
-				continuationObserved = true
 			}
 			// Assemble the actual service response before outer middleware can
 			// replace function calls with approval requests or stamp its own ID.
@@ -411,7 +407,7 @@ func (a *Agent) persistServiceCallHistory(next RunFunc, ctx context.Context, mes
 			}
 		}
 		if stopped {
-			if len(messages) > 0 && !continuationObserved {
+			if len(messages) > 0 {
 				persistCtx := ctx
 				if ctx.Err() != nil {
 					persistCtx = context.WithoutCancel(ctx)

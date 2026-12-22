@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	addr      = ":8888"
-	serverURL = "http://localhost:8888"
+	addr      = "127.0.0.1:8888"
+	serverURL = "http://" + addr
 )
 
 var _ = demo.NewLogger(
@@ -30,7 +30,7 @@ var _ = demo.NewLogger(
 )
 
 func main() {
-	stateSnapshotMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	stateSnapshotMiddleware := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			for update, err := range next(ctx, messages, opts...) {
 				if err != nil {
@@ -61,7 +61,7 @@ func main() {
 				}
 			}
 		}
-	})
+	}}
 
 	token := demo.FoundryTokenCredential()
 
@@ -94,7 +94,7 @@ Then also provide a concise summary in one sentence.`,
 
 	demo.Assistantf("AG-UI server listening at %s", serverURL)
 	demo.Assistantf("Run the matching client with AGUI_SERVER_URL=%s if needed.", serverURL)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	if err := http.ListenAndServe(addr, http.NewCrossOriginProtection().Handler(mux)); err != nil {
 		demo.Panicf("AG-UI server failed on %s: %v", addr, err)
 	}
 }

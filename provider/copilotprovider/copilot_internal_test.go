@@ -5,6 +5,7 @@ package copilotprovider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"iter"
 	"log/slog"
 	"reflect"
@@ -15,26 +16,38 @@ import (
 	copilot "github.com/github/copilot-sdk/go"
 	"github.com/microsoft/agent-framework-go/agent"
 	"github.com/microsoft/agent-framework-go/message"
+	"github.com/microsoft/agent-framework-go/provider/otelprovider"
 	"github.com/microsoft/agent-framework-go/tool"
 	"github.com/microsoft/agent-framework-go/tool/functool"
+
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
-func TestCopilotTool_FunctionInvocationIdentity(t *testing.T) {
+func TestCopilotTool_FunctionInvocation(t *testing.T) {
+	toolFailure := errors.New("original tool failure")
 	for _, tc := range []struct {
 		name            string
 		callID          string
 		trace           bool
 		contextProvider bool
 		block           bool
+		terminate       bool
+		toolErr         error
 	}{
 		{name: "trace context", callID: "call-1", trace: true},
 		{name: "nil trace context", callID: "call-2"},
 		{name: "missing call ID", trace: true},
 		{name: "context provider tool", callID: "call-3", contextProvider: true},
 		{name: "blocked context provider tool", callID: "call-4", contextProvider: true, block: true},
+		{name: "termination after success", callID: "call-5", terminate: true},
+		{name: "termination with tool error", callID: "call-6", terminate: true, toolErr: toolFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type contextKey struct{}
+			session := &agent.Session{}
 			var traceContext context.Context
 			if tc.trace {
 				traceContext = context.WithValue(t.Context(), contextKey{}, "trace")
@@ -45,18 +58,26 @@ func TestCopilotTool_FunctionInvocationIdentity(t *testing.T) {
 				if tc.trace && ctx.Value(contextKey{}) != "trace" {
 					t.Error("tool lost the trace context")
 				}
-				return "found", nil
+				if active, ok := agent.SessionFromContext(ctx); !ok || active != session {
+					t.Error("tool did not receive the run's session")
+				}
+				return "found", tc.toolErr
 			})
-			middleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+			middleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 				middlewareCalls++
+				if active, ok := agent.SessionFromContext(ctx); !ok || active != session {
+					t.Error("function middleware did not receive the run's session")
+				}
 				if invocation.Function != fn || invocation.CallID != tc.callID {
 					t.Errorf("unexpected invocation: %#v", invocation)
 				}
+				invocation.Terminate = tc.terminate
 				if tc.block {
 					return "blocked", nil
 				}
-				return next(ctx, invocation)
-			})
+				return next(ctx)
+			}}
+
 			run := func(_ context.Context, _ []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 				return func(yield func(*agent.ResponseUpdate, error) bool) {
 					converted := copilotTools(options)
@@ -69,7 +90,7 @@ func TestCopilotTool_FunctionInvocationIdentity(t *testing.T) {
 					}
 				}
 			}
-			cfg := agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{middleware}}
+			cfg := agent.Config{Middlewares: []agent.Middleware{middleware}}
 			if tc.contextProvider {
 				cfg.ContextProviders = []agent.ContextProvider{agent.NewContextProvider(agent.ContextProviderConfig{
 					SourceID: "tools",
@@ -80,8 +101,16 @@ func TestCopilotTool_FunctionInvocationIdentity(t *testing.T) {
 			} else {
 				cfg.Tools = []tool.Tool{fn}
 			}
-			a := agent.New(agent.ProviderConfig{Run: run, ManagesToolExecution: true}, cfg)
-			if _, err := a.RunText(t.Context(), "lookup").Collect(); err != nil {
+			a := agent.New(agent.ProviderConfig{Run: run}, cfg)
+			_, err := a.RunText(t.Context(), "lookup", agent.WithSession(session)).Collect()
+			if tc.terminate {
+				if err == nil || !strings.Contains(err.Error(), "copilotprovider: graceful tool termination is not supported") {
+					t.Fatalf("expected unsupported termination error, got %v", err)
+				}
+				if tc.toolErr != nil && !errors.Is(err, tc.toolErr) {
+					t.Fatalf("termination masked the tool error: %v", err)
+				}
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			wantToolCalls := 1
@@ -90,6 +119,70 @@ func TestCopilotTool_FunctionInvocationIdentity(t *testing.T) {
 			}
 			if middlewareCalls != 1 || toolCalls != wantToolCalls {
 				t.Errorf("calls = middleware:%d tool:%d, want 1 and %d", middlewareCalls, toolCalls, wantToolCalls)
+			}
+		})
+	}
+}
+
+func TestCopilotTool_TracesNativeInvocationsInHookOrder(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		_ = tp.Shutdown(t.Context())
+	})
+	sdkCtx, parent := tp.Tracer("copilot").Start(t.Context(), "sdk tool callback")
+	defer parent.End()
+	tracing := agent.Hooks{Function: otelprovider.NewMiddleware(otelprovider.MiddlewareConfig{}).Function}
+	block := agent.Hooks{Function: func(func(context.Context) (any, error), context.Context, *agent.FunctionInvocationContext) (any, error) {
+		return "cached", nil
+	}}
+	for _, tc := range []struct {
+		name        string
+		middlewares []agent.Middleware
+		wantSpan    bool
+		wantTool    bool
+	}{
+		{"invoke", []agent.Middleware{tracing}, true, true},
+		{"short circuit before tracing", []agent.Middleware{block, tracing}, false, false},
+		{"short circuit after tracing", []agent.Middleware{tracing, block}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(recorder.Ended())
+			var toolSpan trace.SpanContext
+			fn := functool.MustNew(functool.Config{Name: "lookup"}, func(ctx context.Context, _ struct{}) (string, error) {
+				toolSpan = trace.SpanContextFromContext(ctx)
+				return "found", nil
+			})
+			run := func(_ context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+				return func(yield func(*agent.ResponseUpdate, error) bool) {
+					_, err := copilotTools(opts)[0].Handler(copilot.ToolInvocation{TraceContext: sdkCtx, ToolCallID: "sdk-call"})
+					if err != nil {
+						yield(nil, err)
+					}
+				}
+			}
+			a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{Tools: []tool.Tool{fn}, Middlewares: tc.middlewares})
+			if _, err := a.RunText(t.Context(), "lookup").Collect(); err != nil {
+				t.Fatal(err)
+			}
+			spans := recorder.Ended()[before:]
+			if toolSpan.IsValid() != tc.wantTool {
+				t.Fatalf("tool received span %v, want invoked = %t", toolSpan, tc.wantTool)
+			}
+			if !tc.wantSpan {
+				if len(spans) != 0 {
+					t.Fatalf("short-circuited call produced %d spans", len(spans))
+				}
+				return
+			}
+			if len(spans) != 1 || spans[0].Name() != "execute_tool lookup" || spans[0].Parent().SpanID() != parent.SpanContext().SpanID() {
+				t.Fatalf("expected one execute_tool span parented by the SDK callback, got %v", spans)
+			}
+			if tc.wantTool && toolSpan.SpanID() != spans[0].SpanContext().SpanID() {
+				t.Error("the native tool did not receive its execute_tool span")
 			}
 		})
 	}

@@ -1031,7 +1031,7 @@ func TestTextSearchProvider_AgentOnDemandToolExecution(t *testing.T) {
 				}).
 				AddText("answer").Build()}
 			a := agent.New(agent.ProviderConfig{
-				Run: runner.Run, Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+				Run: runner.Run, RunLoop: toolautocall.New(toolautocall.Config{}),
 			}, agent.Config{ContextProviders: []agent.ContextProvider{provider}})
 			response, err := a.RunText(t.Context(), "question", agent.Stream(stream)).Collect()
 			if err != nil || response.String() != "answer" || calls != 1 {

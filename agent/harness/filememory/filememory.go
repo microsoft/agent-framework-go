@@ -132,8 +132,8 @@ type Provider struct {
 // working folder.
 //
 // Register the provider in [agent.Config.ContextProviders]. Custom backends
-// using automatic tool-invocation middleware must apply that middleware through
-// [agent.ProviderConfig.Middlewares], after context providers have supplied tools.
+// using automatic tool invocation should set [agent.ProviderConfig.RunLoop]
+// so the loop sees tools supplied by context providers.
 func New(rootDirectory string, cfg Config) (*Provider, error) {
 	store, err := filestore.NewFileSystemStore(rootDirectory)
 	if err != nil {

@@ -195,26 +195,38 @@ func TestIsolationKeyTaskStoreListLeavesEmptyContextFilter(t *testing.T) {
 }
 
 func TestIsolationKeyTaskStoreStrictMissingKey(t *testing.T) {
-	store := a2aprovider.NewIsolationKeyScopedTaskStore(isolationStoreStub{}, isolationConfig(""))
-	if _, err := store.Get(t.Context(), "task-001"); err == nil {
-		t.Fatal("missing key succeeded")
+	for _, key := range []string{"", " \t"} {
+		var calls int
+		inner := isolationStoreStub{get: func(context.Context, a2a.TaskID) (*taskstore.StoredTask, error) {
+			calls++
+			return nil, a2a.ErrTaskNotFound
+		}}
+		store := a2aprovider.NewIsolationKeyScopedTaskStore(inner, isolationConfig(key))
+		if _, err := store.Get(t.Context(), "task-001"); err == nil {
+			t.Fatalf("missing key %q succeeded", key)
+		}
+		if calls != 0 {
+			t.Fatalf("inner store called %d times for key %q", calls, key)
+		}
 	}
 }
 
 func TestIsolationKeyTaskStoreUnscopedMissingKey(t *testing.T) {
-	var got a2a.TaskID
-	var calls int
-	inner := isolationStoreStub{get: func(_ context.Context, id a2a.TaskID) (*taskstore.StoredTask, error) {
-		calls++
-		got = id
-		return nil, a2a.ErrTaskNotFound
-	}}
-	cfg := isolationConfig("")
-	cfg.AllowUnscoped = true
-	store := a2aprovider.NewIsolationKeyScopedTaskStore(inner, cfg)
-	_, _ = store.Get(t.Context(), "task-001")
-	if got != "task-001" || calls != 1 {
-		t.Fatalf("delegated ID = %q", got)
+	for _, key := range []string{"", " \t"} {
+		var got a2a.TaskID
+		var calls int
+		inner := isolationStoreStub{get: func(_ context.Context, id a2a.TaskID) (*taskstore.StoredTask, error) {
+			calls++
+			got = id
+			return nil, a2a.ErrTaskNotFound
+		}}
+		cfg := isolationConfig(key)
+		cfg.AllowUnscoped = true
+		store := a2aprovider.NewIsolationKeyScopedTaskStore(inner, cfg)
+		_, _ = store.Get(t.Context(), "task-001")
+		if got != "task-001" || calls != 1 {
+			t.Fatalf("key %q delegated ID = %q", key, got)
+		}
 	}
 }
 

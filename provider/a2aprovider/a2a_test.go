@@ -19,7 +19,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/microsoft/agent-framework-go/agent"
-	"github.com/microsoft/agent-framework-go/internal/agenttest"
 	"github.com/microsoft/agent-framework-go/internal/telemetry"
 	"github.com/microsoft/agent-framework-go/message"
 	a2a1 "github.com/microsoft/agent-framework-go/provider/a2aprovider"
@@ -1277,7 +1276,7 @@ func TestRunWithContinuationTokenAndMessages(t *testing.T) {
 	transport := &mockA2ATransport{}
 	a := newTestAgent(transport, agent.Config{})
 
-	result, err := a.RunText(t.Context(), "Test message", agent.WithContinuationToken(agenttest.NewContinuationToken(t, "task-123"))).Collect()
+	result, err := a.RunText(t.Context(), "Test message", agent.WithContinuationToken("task-123")).Collect()
 	const wantError = "messages are not allowed when continuing a background response using a continuation token"
 	if err == nil || err.Error() != wantError {
 		t.Fatalf("error = %v, want %q", err, wantError)
@@ -1298,7 +1297,7 @@ func TestRunWithContinuationToken(t *testing.T) {
 	}
 	a := newTestAgent(transport, agent.Config{})
 
-	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "task-123"))).Collect()
+	_, err := a.Run(t.Context(), nil, agent.WithContinuationToken("task-123")).Collect()
 	if err != nil {
 		t.Fatalf("error = %v, want nil", err)
 	}
@@ -1337,7 +1336,7 @@ func TestRunValidatesRequestedContextID(t *testing.T) {
 							}
 							transport.responseToReturn = task
 							transport.subscribeResponseToReturn = task
-							opts = append(opts, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "task-1")))
+							opts = append(opts, agent.WithContinuationToken("task-1"))
 							messages = nil
 						}
 						session := &agent.Session{}
@@ -1345,6 +1344,10 @@ func TestRunValidatesRequestedContextID(t *testing.T) {
 							opts = append(opts, agent.WithSession(session))
 						}
 						a := newTestAgent(transport, agent.Config{})
+						before, err := session.MarshalJSON()
+						if err != nil {
+							t.Fatal(err)
+						}
 						response, err := a.Run(t.Context(), messages, opts...).Collect()
 						if !continuation {
 							if transport.capturedMessageSendParams == nil || transport.capturedMessageSendParams.Message.ContextID != "ctx-request" {
@@ -1355,8 +1358,12 @@ func TestRunValidatesRequestedContextID(t *testing.T) {
 							if err == nil || !strings.Contains(err.Error(), "mismatched context ID") {
 								t.Fatalf("error = %v, want mismatched context ID", err)
 							}
-							if session.ServiceID() != "" || latestTaskID(session) != "" {
-								t.Fatalf("invalid response changed session: context=%q, task=%q", session.ServiceID(), latestTaskID(session))
+							after, err := session.MarshalJSON()
+							if err != nil {
+								t.Fatal(err)
+							}
+							if !slices.Equal(before, after) {
+								t.Fatal("mismatched context ID changed the session")
 							}
 							return
 						}
@@ -1783,7 +1790,7 @@ func TestRunStreamingWithContinuationTokenAndMessages(t *testing.T) {
 
 	var gotErr error
 	var yields int
-	for update, err := range a.RunText(t.Context(), "Test message", agent.WithContinuationToken(agenttest.NewContinuationToken(t, "task-123")), agent.Stream(true)) {
+	for update, err := range a.RunText(t.Context(), "Test message", agent.WithContinuationToken("task-123"), agent.Stream(true)) {
 		yields++
 		if update != nil {
 			t.Errorf("update = %#v, want nil for invalid continuation input", update)
@@ -1812,7 +1819,7 @@ func TestRunStreamingWithContinuationToken_UsesSubscribeToTask(t *testing.T) {
 	a := newTestAgent(transport, agent.Config{})
 
 	var updates []*agent.ResponseUpdate
-	for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "task-456")), agent.Stream(true)) {
+	for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken("task-456"), agent.Stream(true)) {
 		if err != nil {
 			t.Fatalf("error = %v, want nil", err)
 		}
@@ -1850,7 +1857,7 @@ func TestRunStreamingWithContinuationToken_PassesCorrectTaskID(t *testing.T) {
 	}
 	a := newTestAgent(transport, agent.Config{})
 
-	for _, err := range a.Run(t.Context(), nil, agent.WithContinuationToken(agenttest.NewContinuationToken(t, expectedTaskID)), agent.Stream(true)) {
+	for _, err := range a.Run(t.Context(), nil, agent.WithContinuationToken(expectedTaskID), agent.Stream(true)) {
 		if err != nil {
 			t.Fatalf("error = %v, want nil", err)
 		}
@@ -1861,6 +1868,53 @@ func TestRunStreamingWithContinuationToken_PassesCorrectTaskID(t *testing.T) {
 	}
 	if got := string(transport.capturedSubscribeToTaskReq.ID); got != expectedTaskID {
 		t.Errorf("SubscribeToTaskRequest.ID = %q, want %q", got, expectedTaskID)
+	}
+}
+
+func TestRunStreamingWithContinuationToken_ReconnectsAfterInterruption(t *testing.T) {
+	const taskID = "task-123"
+	transport := &mockA2ATransport{
+		streamingResponsesToReturn: []a2a.Event{
+			&a2a.Task{ID: taskID, ContextID: "ctx-456", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+			&a2a.TaskStatusUpdateEvent{TaskID: taskID, ContextID: "ctx-456", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+		},
+		subscribeResponseToReturn: &a2a.Message{
+			ID: "reply", Role: a2a.MessageRoleAgent, TaskID: taskID,
+			Parts: a2a.ContentParts{a2a.NewTextPart("task complete")},
+		},
+	}
+	a := newTestAgent(transport, agent.Config{})
+	ctx := t.Context()
+	session, err := a.CreateSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var token string
+	for update, err := range a.RunText(ctx, "start", agent.WithSession(session), agent.Stream(true)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if update != nil {
+			token = update.ContinuationToken
+		}
+		break
+	}
+	if token != taskID {
+		t.Fatalf("first streamed token = %q, want task ID %q", token, taskID)
+	}
+
+	response, err := a.Run(ctx, nil, agent.WithSession(session), agent.WithContinuationToken(token), agent.Stream(true)).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := transport.requestMethods, []string{"SendStreamingMessage", "SubscribeToTask"}; !slices.Equal(got, want) {
+		t.Errorf("request methods = %v, want %v", got, want)
+	}
+	if req := transport.capturedSubscribeToTaskReq; req == nil || req.ID != taskID {
+		t.Errorf("SubscribeToTask request = %+v, want task ID %q", req, taskID)
+	}
+	if got := response.String(); got != "task complete" {
+		t.Errorf("resumed text = %q, want %q", got, "task complete")
 	}
 }
 
@@ -1885,7 +1939,7 @@ func TestRunStreamingWithContinuationTokenWhenSubscribeFailsWithUnsupportedOpera
 	a := newTestAgent(transport, agent.Config{})
 
 	var updates []*agent.ResponseUpdate
-	for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken(agenttest.NewContinuationToken(t, taskID)), agent.Stream(true)) {
+	for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken(taskID), agent.Stream(true)) {
 		if err != nil {
 			t.Fatalf("error = %v, want nil", err)
 		}
@@ -1947,7 +2001,7 @@ func TestRunStreamingWithContinuationTokenWhenSubscribeFailsWithUnsupportedOpera
 				t.Fatal(err)
 			}
 
-			for _, err := range a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(agenttest.NewContinuationToken(t, taskID)), agent.Stream(true)) {
+			for _, err := range a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(taskID), agent.Stream(true)) {
 				if err != nil {
 					t.Fatalf("error = %v, want nil", err)
 				}
@@ -1977,7 +2031,7 @@ func TestRunStreamingWithContinuationTokenWhenSubscribeFailsWithNonUnsupportedEr
 
 			var gotErr error
 			var yields int
-			for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "error-task-123")), agent.Stream(true)) {
+			for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken("error-task-123"), agent.Stream(true)) {
 				yields++
 				if update != nil {
 					t.Errorf("update = %#v, want none from failed subscription", update)
@@ -2015,7 +2069,7 @@ func TestRunStreamingWithContinuationTokenWhenSubscribeAndGetTaskBothFailPropaga
 
 	var gotErr error
 	var yields int
-	for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken(agenttest.NewContinuationToken(t, "failed-task-789")), agent.Stream(true)) {
+	for update, err := range a.Run(t.Context(), nil, agent.WithContinuationToken("failed-task-789"), agent.Stream(true)) {
 		yields++
 		if update != nil {
 			t.Errorf("update = %#v, want none from failed fallback", update)
@@ -2802,11 +2856,6 @@ func TestRunWithSubmittedTaskResponseMetadata(t *testing.T) {
 	} else if raw.ID != "task-789" {
 		t.Errorf("raw task ID = %q, want task-789", raw.ID)
 	}
-	if result.ContinuationToken == "" {
-		t.Error("continuation token is empty")
-	} else if got := agenttest.DecodeContinuationToken(t, result.ContinuationToken).InnerToken; got != "task-789" {
-		t.Errorf("continuation task ID = %q, want task-789", got)
-	}
 	if session.ServiceID() != "context-456" || latestTaskID(session) != "task-789" {
 		t.Errorf("session IDs = %q, %q, want context-456 and task-789", session.ServiceID(), latestTaskID(session))
 	}
@@ -2818,6 +2867,16 @@ func TestRunWithSubmittedTaskResponseMetadata(t *testing.T) {
 	}
 	if got := result.AdditionalProperties["count"]; got != 42 {
 		t.Errorf("count = %#v, want 42", got)
+	}
+
+	if result.ContinuationToken == "" {
+		t.Fatal("continuation token is empty")
+	}
+	if _, err := a.Run(t.Context(), nil, agent.WithSession(session), agent.WithContinuationToken(result.ContinuationToken)).Collect(); err != nil {
+		t.Fatalf("resume submitted task: %v", err)
+	}
+	if req := transport.capturedGetTaskReq; req == nil || req.ID != "task-789" {
+		t.Errorf("GetTask request = %+v, want task-789", req)
 	}
 }
 
@@ -2923,7 +2982,7 @@ func TestRunWithTaskResponseScopesSurviveCollectedMiddleware(t *testing.T) {
 			ID: "artifact", Parts: a2a.ContentParts{a2a.NewTextPart("reply")}, Metadata: map[string]any{"shared": "artifact"},
 		}},
 	}
-	middleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	middleware := agent.Hooks{Agent: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			response, err := agent.ResponseStream(next(ctx, messages, options...)).Collect()
 			if err != nil {
@@ -2936,7 +2995,8 @@ func TestRunWithTaskResponseScopesSurviveCollectedMiddleware(t *testing.T) {
 				}
 			}
 		}
-	})
+	}}
+
 	a := newTestAgent(&mockA2ATransport{responseToReturn: task}, agent.Config{Middlewares: []agent.Middleware{middleware, middleware}})
 	result, err := a.RunText(t.Context(), "hello").Collect()
 	if err != nil {

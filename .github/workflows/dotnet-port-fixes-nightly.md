@@ -35,8 +35,9 @@ steps:
      working-directory: ${{ github.workspace }}
      run: |
         set -euo pipefail
+        go mod download
         go -C _catalog mod download
-        git diff --exit-code -- _catalog/go.mod _catalog/go.sum
+        git diff --exit-code -- go.mod go.sum _catalog/go.mod _catalog/go.sum
 permissions:
    contents: read
    pull-requests: read
@@ -66,13 +67,14 @@ tools:
    github:
       toolsets: [context, repos, issues, pull_requests]
 safe-outputs:
-   github-app:
-      client-id: Iv23liUO5H4lTSrArWgE
-      private-key: ${{ secrets.GHMANAGER_GITHUBAPP_MICROSOFT_AGENT_FRAMEWORK_FOR_GO_PRIVATE_KEY_PEM }}
+   github-token: ${{ secrets.GITHUB_TOKEN }}
    max-patch-size: 4096
    noop:
       report-as-issue: false
    create-pull-request:
+      github-app:
+         client-id: Iv23liUO5H4lTSrArWgE
+         private-key: ${{ secrets.GHMANAGER_GITHUBAPP_MICROSOFT_AGENT_FRAMEWORK_FOR_GO_PRIVATE_KEY_PEM }}
       max: 1
       title-prefix: "[dotnet-port-fixes] "
       draft: true
@@ -101,6 +103,8 @@ Work as a single agent; do not delegate or launch sub-agents. Complete selection
 ## Prepared evidence
 
 Work from `${{ github.workspace }}`. Setup fetches upstream `main` before the sandbox starts, verifies its .NET source/test trees, and exports the immutable `DOTNET_UPSTREAM_SHA` plus `DOTNET_COMMITS_FILE`. The file lists up to 50 recent first-parent commits touching `dotnet/`, with full SHA, date, and subject. This workflow targets that fetched revision, not the symbol inventory's release or a later moving upstream head.
+
+Setup also downloads the root Go module and catalog tooling dependencies before the agent starts. Use the prepared module cache for dependency/source inspection; do not wrap Go commands in `timeout` or repeat dependency downloads. A direct, allowlisted `go` command is available.
 
 Use the supplied SHA directly. Verify it with `git cat-file -e "${DOTNET_UPSTREAM_SHA:?Missing prepared revision}^{commit}"`. Locate paths with `git ls-tree -r --name-only "$DOTNET_UPSTREAM_SHA" -- dotnet/src dotnet/tests` or `git grep`, and read source/tests with `git show "$DOTNET_UPSTREAM_SHA:dotnet/<path>"`. The upstream files are in the local object database, not the Go worktree. Do not fetch, add remotes, or switch to upstream branches inside the agent.
 

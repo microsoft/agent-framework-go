@@ -95,19 +95,19 @@ The `go-only` view returns the original baseline and a paged `go_only` object. I
 
 ### Weekly audit coverage
 
-The [weekly maintenance workflow](../.github/workflows/symbolmap-maintenance-weekly.md) keeps one agent session, but validates completion independently before allowing a PR or `noop`. Its pre-agent step builds a trusted validator and freezes an `audit-plan.json` with a flat `items` list for:
+The [weekly maintenance workflow](../.github/workflows/symbolmap-maintenance-weekly.md) keeps one agent session, but validates completion independently before allowing a PR or `noop`. Scheduled runs rotate through 16 assessment shards selected from stable leaf identities, so adding an earlier declaration does not move existing leaves. Newly assessed leaves are picked up when their assigned shard runs; a full set of successful, unmodified runs over an unchanged catalog covers every assessed mapping. API/member/behavior and Go-only items are not sharded and remain covered every run. Manual dispatch can select a shard, and rerunning a failed run preserves its shard. Manually overriding a scheduled shard requires backfilling the skipped shard. The pre-agent step builds a trusted validator and freezes an `audit-plan.json` with a flat `items` list for:
 
-- Every original assessed leaf, including all statuses and out-of-inventory-scope assessments.
+- Every original assessed leaf in the selected shard, including all statuses and out-of-inventory-scope assessments.
 - Every API-report entry and exported member of added types/packages.
 - Every recent commit/file diff, including behavioral changes without API changes.
 - Existing Go-only assessments, counted separately from .NET leaves.
 
-`go -C _catalog run ./cmd/symbolmap audit-plan -changes <complete-changes.json> -patch <recent-go-changes.patch>` creates the plan without changing the catalog. Each item has an `id`, `kind`, and `subject`. It requires the complete unfiltered `changes` report and the matching indexed Go checkout. It preserves original API/assessment indexes, pinned source revisions, parent API IDs for additional members, and complete patch line ranges. The agent groups items into bounded review batches following the workflow prompt; batch IDs, grouping, and size limits are not part of the coverage format.
+`go -C _catalog run ./cmd/symbolmap audit-plan -changes <complete-changes.json> -patch <recent-go-changes.patch>` creates an unsharded schema-version 3 plan without changing the catalog. `-assessment-shard N -assessment-shards 16` selects one zero-based shard of assessment leaves while keeping the other item kinds complete. The plan records `assessment_shard`, `assessment_shards`, `assessment_total`, and `assessment_count`. Assessment item IDs are SHA-256 identifiers of their assembly, namespace, type, kind, and member identity, so adding an earlier declaration does not change existing IDs or shard assignments. Each item has an `id`, `kind`, and `subject`; assessment items also carry their identity for independent shard validation. It requires the complete unfiltered `changes` report and the matching indexed Go checkout. It preserves original API indexes, pinned source revisions, parent API IDs for additional members, and complete patch line ranges. The agent groups items into bounded review batches following the workflow prompt; batch IDs, grouping, and size limits are not part of the coverage format.
 
 Reviewers return one receipt per item as a JSON stream, conventionally one object per line:
 
 ```json
-{"id":"assessment:0","subject":"<exact plan subject>","outcome":"no-change","reason":"<source-backed conclusion>","evidence":[{"repository":"<plan Go repository>","commit":"<plan head>","path":"agent/agent.go","line":1},{"repository":"<item .NET repository>","commit":"<item .NET commit>","path":"dotnet/src/Example.cs","line":1}]}
+{"id":"assessment:<stable-id>","subject":"<exact plan subject>","outcome":"no-change","reason":"<source-backed conclusion>","evidence":[{"repository":"<plan Go repository>","commit":"<plan head>","path":"agent/agent.go","line":1},{"repository":"<item .NET repository>","commit":"<item .NET commit>","path":"dotnet/src/Example.cs","line":1}]}
 ```
 
 Every required identity must have exactly one receipt with its exact subject, a substantive outcome, nonempty reason, and source references. Receipt order does not matter. Outcomes are `no-change`, `correction`, `addition`, `go-specific`, or `scope-limitation`; unresolved work is not complete. New assessments require an `implementing_commit` from the plan's recent commits and never increase original-leaf coverage.

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -18,17 +17,92 @@ import (
 	"github.com/microsoft/agent-framework-go/tool/functool"
 )
 
-func TestProviderConfig_ManagesToolExecution_ToolOptions(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		invokes    bool
-		middleware bool
-	}{
-		{name: "not opted in", middleware: true},
-		{name: "no middleware", invokes: true},
-		{name: "enabled", invokes: true, middleware: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+type multiScopeTrace struct {
+	trace *[]string
+	name  string
+}
+
+func (m multiScopeTrace) Hooks() agent.Hooks {
+	*m.trace = append(*m.trace, m.name+"-hooks")
+	return agent.Hooks{
+		Agent:    anonymousMiddlewareTrace(m.trace, m.name+"-agent"),
+		Provider: anonymousMiddlewareTrace(m.trace, m.name+"-model"),
+		Function: executionPortTraceMiddleware(m.trace, m.name+"-fn-Pre", m.name+"-fn-Post").Function,
+	}
+}
+
+type callHooksOnly struct{ agent.Middleware }
+
+func (m callHooksOnly) Hooks() agent.Hooks {
+	hooks := m.Middleware.Hooks()
+	hooks.Agent = nil
+	return hooks
+}
+
+func TestCallMiddleware_ForwardedProviderOptionsDoNotReinstall(t *testing.T) {
+	var trace []string
+	fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
+		trace = append(trace, "tool")
+		return "found", nil
+	})
+	innerHook := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, in *agent.FunctionInvocationContext) (any, error) {
+		if in.Function != fn {
+			t.Error("inner middleware did not receive the original tool")
+		}
+		trace = append(trace, "inner-fn-Pre")
+		result, err := next(ctx)
+		trace = append(trace, "inner-fn-Post")
+		return result, err
+	}}
+	inner := agent.New(agent.ProviderConfig{
+		Run: func(ctx context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			return func(yield func(*agent.ResponseUpdate, error) bool) {
+				tl, _ := agent.GetOption(opts, agent.WithTool)
+				call := agent.FunctionInvocationContext{Function: tl.(tool.FuncTool), Arguments: "{}"}
+				result, err := call.Invoke(ctx, opts)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				yield(&agent.ResponseUpdate{Contents: message.NewText(result.(string)).Contents}, nil)
+			}
+		},
+	}, agent.Config{
+		Tools:       []tool.Tool{fn},
+		Middlewares: []agent.Middleware{innerHook},
+	})
+	outer := agent.New(agent.ProviderConfig{Run: func(ctx context.Context, msgs []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+		return iter.Seq2[*agent.ResponseUpdate, error](inner.Run(ctx, msgs, opts...))
+	}}, agent.Config{})
+	run := anonymousMiddlewareTrace(&trace, "agent")
+	calls := callHooksOnly{multiScopeTrace{trace: &trace, name: "outer"}}
+	_, err := outer.RunText(t.Context(), "lookup", agent.WithMiddleware(agent.Hooks{Agent: run}), agent.WithMiddleware(calls)).Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"outer-hooks", "agent-Pre", "outer-model-Pre", "inner-fn-Pre", "outer-fn-Pre", "tool", "outer-fn-Post", "inner-fn-Post", "outer-model-Post", "agent-Post"}
+	if !slices.Equal(trace, want) {
+		t.Fatalf("middleware order = %q, want %q", trace, want)
+	}
+}
+
+func TestWithMiddleware_RejectsAgentMiddlewareFromContextProvider(t *testing.T) {
+	var trace []string
+	p := agent.NewContextProvider(agent.ContextProviderConfig{
+		SourceID: "late",
+		Provide: func(context.Context, agent.InvokingContext) ([]*message.Message, []agent.Option, error) {
+			return nil, []agent.Option{agent.WithMiddleware(multiScopeTrace{trace: &trace, name: "late"})}, nil
+		},
+	})
+	a := agent.New(agent.ProviderConfig{Run: failRunFunc(errors.New("unexpected provider call"))}, agent.Config{ContextProviders: []agent.ContextProvider{p}})
+	if _, err := a.RunText(t.Context(), "hello").Collect(); err == nil || !strings.Contains(err.Error(), "agent middleware cannot be added") {
+		t.Fatalf("RunText error = %v, want late agent middleware error", err)
+	}
+}
+
+func TestFunctionInvocationContext_InvokeToolOptions(t *testing.T) {
+	for _, withMiddleware := range []bool{false, true} {
+		t.Run(fmt.Sprintf("middleware=%t", withMiddleware), func(t *testing.T) {
 			fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
 				return "found", nil
 			})
@@ -39,28 +113,30 @@ func TestProviderConfig_ManagesToolExecution_ToolOptions(t *testing.T) {
 				agent.WithTool(nil), agent.WithTool(schemaOnly), agent.WithInstructions("last"),
 			}
 			cfg := agent.Config{}
-			if tc.middleware {
-				cfg.FunctionMiddlewares = []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
-					result, err := next(ctx, invocation)
+			if withMiddleware {
+				cfg.Middlewares = []agent.Middleware{agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+					result, err := next(ctx)
 					if err != nil {
 						return nil, err
 					}
 					return "wrapped " + result.(string), nil
-				}}
+				}}}
 			}
 			run := func(ctx context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 				return func(yield func(*agent.ResponseUpdate, error) bool) {
 					tools := slices.Collect(agent.AllOptions(opts, agent.WithTool))
-					if len(tools) != 3 || tools[1] != hosted || tools[2] != schemaOnly {
-						t.Fatalf("non-function tools or tool order changed: %v", tools)
-					}
-					if (!tc.invokes || !tc.middleware) && tools[0] != fn {
-						t.Error("tool changed without native invocation middleware")
+					if !slices.Equal(tools, []tool.Tool{fn, hosted, schemaOnly}) {
+						t.Fatalf("provider did not receive the original tools in order: %v", tools)
 					}
 					if got := slices.Collect(agent.AllOptions(opts, agent.WithInstructions)); !slices.Equal(got, []string{"first", "last"}) {
 						t.Errorf("instructions = %v, want [first last]", got)
 					}
-					result, err := tools[0].(tool.FuncTool).Call(ctx, "{}")
+					var empty agent.FunctionInvocationContext
+					if _, err := empty.Invoke(ctx, opts); err == nil {
+						t.Error("invoking a nil tool did not return an error")
+					}
+					call := agent.FunctionInvocationContext{Function: tools[0].(tool.FuncTool), Arguments: "{}"}
+					result, err := call.Invoke(ctx, opts)
 					if err != nil {
 						yield(nil, err)
 						return
@@ -68,13 +144,13 @@ func TestProviderConfig_ManagesToolExecution_ToolOptions(t *testing.T) {
 					yield(&agent.ResponseUpdate{Contents: []message.Content{&message.TextContent{Text: result.(string)}}}, nil)
 				}
 			}
-			a := agent.New(agent.ProviderConfig{Run: run, ManagesToolExecution: tc.invokes}, cfg)
+			a := agent.New(agent.ProviderConfig{Run: run}, cfg)
 			response, err := a.RunText(t.Context(), "lookup", options...).Collect()
 			if err != nil {
 				t.Fatal(err)
 			}
 			want := "found"
-			if tc.invokes && tc.middleware {
+			if withMiddleware {
 				want = "wrapped found"
 			}
 			if response.String() != want {
@@ -87,7 +163,7 @@ func TestProviderConfig_ManagesToolExecution_ToolOptions(t *testing.T) {
 	}
 }
 
-func TestProviderConfig_ManagesToolExecution(t *testing.T) {
+func TestFunctionInvocationContext_Invoke(t *testing.T) {
 	toolFailure := errors.New("tool failed")
 	for _, source := range []string{"configured", "run option", "context provider", "provider middleware"} {
 		for _, tc := range []struct {
@@ -119,7 +195,7 @@ func TestProviderConfig_ManagesToolExecution(t *testing.T) {
 				if tc.approval {
 					fn = tool.ApprovalRequiredFunc(fn)
 				}
-				first := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				first := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 					order = append(order, "first before")
 					if invocation.Function != fn || invocation.CallID != callID || invocation.Arguments != `{"value":"original"}` {
 						t.Errorf("unexpected invocation: %#v", invocation)
@@ -131,23 +207,24 @@ func TestProviderConfig_ManagesToolExecution(t *testing.T) {
 						return "blocked", nil
 					}
 					invocation.Arguments = `{"value":"changed"}`
-					result, err := next(context.WithValue(ctx, middlewareKey{}, invocation.CallID), invocation)
+					result, err := next(context.WithValue(ctx, middlewareKey{}, invocation.CallID))
 					order = append(order, "first after")
 					if err != nil {
 						return nil, err
 					}
 					return "wrapped " + result.(string), nil
-				})
-				second := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+				}}
+
+				second := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 					order = append(order, "second before")
-					result, err := next(ctx, invocation)
+					result, err := next(ctx)
 					order = append(order, "second after")
 					return result, err
-				})
+				}}
+
 				toolOptions := []agent.Option{agent.WithTool(fn)}
-				cfg := agent.Config{FunctionMiddlewares: []agent.FunctionInvocationMiddleware{first, nil, second}}
+				cfg := agent.Config{Middlewares: []agent.Middleware{first, nil, second}}
 				var runOptions []agent.Option
-				var providerMiddlewares []agent.Middleware
 				switch source {
 				case "configured":
 					cfg.Tools = []tool.Tool{fn}
@@ -161,9 +238,9 @@ func TestProviderConfig_ManagesToolExecution(t *testing.T) {
 						},
 					})}
 				case "provider middleware":
-					providerMiddlewares = []agent.Middleware{agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+					cfg.Middlewares = append(cfg.Middlewares, agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 						return next(ctx, messages, append(slices.Clone(options), toolOptions...)...)
-					})}
+					}})
 				}
 				run := func(ctx context.Context, _ []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 					return func(yield func(*agent.ResponseUpdate, error) bool) {
@@ -174,9 +251,8 @@ func TestProviderConfig_ManagesToolExecution(t *testing.T) {
 						if function == nil {
 							t.Fatal("provider did not receive the function tool")
 						}
-						if function.Name() != fn.Name() || function.Description() != fn.Description() ||
-							!reflect.DeepEqual(function.Schema(), fn.Schema()) || !reflect.DeepEqual(function.ReturnSchema(), fn.ReturnSchema()) {
-							t.Error("wrapped tool metadata changed")
+						if function != fn {
+							t.Error("provider did not receive the original tool")
 						}
 						approval, ok := function.(tool.ApprovalRequiredTool)
 						if got := ok && approval.ApprovalRequired(); got != tc.approval {
@@ -185,7 +261,8 @@ func TestProviderConfig_ManagesToolExecution(t *testing.T) {
 						if len(order) != 0 {
 							t.Fatal("middleware ran before the tool was invoked")
 						}
-						result, err := function.Call(agent.WithFuncCallID(ctx, callID), `{"value":"original"}`)
+						call := agent.FunctionInvocationContext{Function: function, CallID: callID, Arguments: `{"value":"original"}`}
+						result, err := call.Invoke(ctx, options)
 						if err != nil {
 							yield(nil, err)
 							return
@@ -196,9 +273,8 @@ func TestProviderConfig_ManagesToolExecution(t *testing.T) {
 						}, nil)
 					}
 				}
-				a := agent.New(agent.ProviderConfig{Run: run, Middlewares: providerMiddlewares, ManagesToolExecution: true}, cfg)
+				a := agent.New(agent.ProviderConfig{Run: run}, cfg)
 				ctx := context.WithValue(t.Context(), traceKey{}, "trace")
-				ctx = agent.WithFuncCallID(ctx, "parent-call")
 				for _, id := range []string{"call-1", ""} {
 					callID = id
 					order = nil
@@ -227,25 +303,26 @@ func TestProviderConfig_ManagesToolExecution(t *testing.T) {
 	}
 }
 
-func TestProviderConfig_ManagesToolExecution_InsideProviderMiddleware(t *testing.T) {
+func TestFunctionInvocationContext_InvokeInsideProviderMiddleware(t *testing.T) {
 	var executionOrder []string
 	fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
 		executionOrder = append(executionOrder, "tool")
 		return "found", nil
 	})
-	functionMiddleware := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+	functionMiddleware := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 		executionOrder = append(executionOrder, "function before")
 		if invocation.Function != fn {
 			t.Error("middleware did not receive the original tool")
 		}
-		result, err := next(ctx, invocation)
+		result, err := next(ctx)
 		executionOrder = append(executionOrder, "function after")
 		if err != nil {
 			return nil, err
 		}
 		return "wrapped " + result.(string), nil
-	})
-	providerMiddleware := agent.MiddlewareFunc(func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+	}}
+
+	providerMiddleware := agent.Hooks{Provider: func(next agent.RunFunc, ctx context.Context, messages []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			executionOrder = append(executionOrder, "run before")
 			for range 2 {
@@ -264,11 +341,13 @@ func TestProviderConfig_ManagesToolExecution_InsideProviderMiddleware(t *testing
 			}
 			executionOrder = append(executionOrder, "run after")
 		}
-	})
+	}}
+
 	run := func(ctx context.Context, _ []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			tl, _ := agent.GetOption(options, agent.WithTool)
-			result, err := tl.(tool.FuncTool).Call(ctx, "{}")
+			call := agent.FunctionInvocationContext{Function: tl.(tool.FuncTool), Arguments: "{}"}
+			result, err := call.Invoke(ctx, options)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -276,11 +355,11 @@ func TestProviderConfig_ManagesToolExecution_InsideProviderMiddleware(t *testing
 			yield(&agent.ResponseUpdate{Contents: []message.Content{&message.TextContent{Text: result.(string)}}}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{
-		Run: run, Middlewares: []agent.Middleware{providerMiddleware}, ManagesToolExecution: true,
-	}, agent.Config{Tools: []tool.Tool{fn}, FunctionMiddlewares: []agent.FunctionInvocationMiddleware{functionMiddleware}})
+	a := agent.New(agent.ProviderConfig{Run: run},
+		agent.Config{Tools: []tool.Tool{fn}, Middlewares: []agent.Middleware{providerMiddleware, functionMiddleware}})
 	var results []string
-	for update, err := range a.RunText(t.Context(), "lookup") {
+	perRun := agent.WithMiddleware(executionPortTraceMiddleware(&executionOrder, "per-run before", "per-run after"))
+	for update, err := range a.RunText(t.Context(), "lookup", perRun) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,8 +370,8 @@ func TestProviderConfig_ManagesToolExecution_InsideProviderMiddleware(t *testing
 	}
 	wantOrder := []string{
 		"run before",
-		"function before", "tool", "function after",
-		"function before", "tool", "function after",
+		"function before", "per-run before", "tool", "per-run after", "function after",
+		"function before", "per-run before", "tool", "per-run after", "function after",
 		"run after",
 	}
 	if !slices.Equal(executionOrder, wantOrder) {
@@ -300,9 +379,9 @@ func TestProviderConfig_ManagesToolExecution_InsideProviderMiddleware(t *testing
 	}
 }
 
-func TestProviderConfig_ManagesToolExecution_FunctionReplacement(t *testing.T) {
+func TestFunctionInvocationContext_InvokeReplacement(t *testing.T) {
 	var order []string
-	var capturedInvocation *agent.FunctionInvocationContext
+	var call agent.FunctionInvocationContext
 	original := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
 		order = append(order, "original")
 		t.Fatal("original tool invoked after middleware replaced it")
@@ -312,14 +391,16 @@ func TestProviderConfig_ManagesToolExecution_FunctionReplacement(t *testing.T) {
 		order = append(order, "replacement")
 		return "replacement", nil
 	})
-	first := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+	first := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 		order = append(order, "first before")
-		capturedInvocation = invocation
+		if invocation != &call {
+			t.Fatal("middleware did not receive the caller's invocation")
+		}
 		if invocation.Function != original {
 			t.Errorf("middleware received %v, want original function", invocation.Function)
 		}
 		invocation.Function = replacement
-		result, err := next(ctx, invocation)
+		result, err := next(ctx)
 		order = append(order, "first after")
 		if invocation.Function != replacement {
 			t.Errorf("function restored before middleware returned: got %v, want replacement", invocation.Function)
@@ -327,17 +408,23 @@ func TestProviderConfig_ManagesToolExecution_FunctionReplacement(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
+		invocation.Terminate = true
 		return "wrapped " + result.(string), nil
-	})
-	second := agent.FunctionInvocationMiddleware(func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
+	}}
+
+	second := agent.Hooks{Function: func(next func(context.Context) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
 		order = append(order, "second before")
-		t.Error("later middleware invoked for replacement")
-		return "unexpected", nil
-	})
+		if invocation != &call || invocation.Function != replacement {
+			t.Fatal("later middleware did not receive the same invocation with its replacement")
+		}
+		return next(ctx)
+	}}
+
 	run := func(ctx context.Context, _ []*message.Message, options ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 		return func(yield func(*agent.ResponseUpdate, error) bool) {
 			tl, _ := agent.GetOption(options, agent.WithTool)
-			result, err := tl.(tool.FuncTool).Call(ctx, "{}")
+			call = agent.FunctionInvocationContext{Function: tl.(tool.FuncTool), Arguments: "{}"}
+			result, err := call.Invoke(ctx, options)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -345,9 +432,9 @@ func TestProviderConfig_ManagesToolExecution_FunctionReplacement(t *testing.T) {
 			yield(&agent.ResponseUpdate{Contents: []message.Content{&message.TextContent{Text: result.(string)}}}, nil)
 		}
 	}
-	a := agent.New(agent.ProviderConfig{Run: run, ManagesToolExecution: true}, agent.Config{
-		Tools:               []tool.Tool{original},
-		FunctionMiddlewares: []agent.FunctionInvocationMiddleware{first, second},
+	a := agent.New(agent.ProviderConfig{Run: run}, agent.Config{
+		Tools:       []tool.Tool{original},
+		Middlewares: []agent.Middleware{first, second},
 	})
 	response, err := a.RunText(t.Context(), "lookup").Collect()
 	if err != nil {
@@ -356,61 +443,30 @@ func TestProviderConfig_ManagesToolExecution_FunctionReplacement(t *testing.T) {
 	if response.String() != "wrapped replacement" {
 		t.Errorf("response = %q, want %q", response.String(), "wrapped replacement")
 	}
-	if capturedInvocation == nil || capturedInvocation.Function != original {
-		t.Errorf("function was not restored after middleware returned: %#v", capturedInvocation)
+	if call.Function != original {
+		t.Errorf("function was not restored after middleware returned: %v", call.Function)
 	}
-	if !slices.Equal(order, []string{"first before", "replacement", "first after"}) {
-		t.Errorf("order = %v, want [first before replacement first after]", order)
+	if !call.Terminate {
+		t.Error("caller did not see the middleware's termination request")
 	}
-}
-
-func TestProviderConfig_ManagesToolExecution_RejectsTermination(t *testing.T) {
-	toolFailure := errors.New("original tool failure")
-	for _, toolErr := range []error{nil, toolFailure} {
-		t.Run(fmt.Sprint(toolErr), func(t *testing.T) {
-			fn := functool.MustNew(functool.Config{Name: "lookup"}, func(context.Context, struct{}) (string, error) {
-				return "found", toolErr
-			})
-			run := func(ctx context.Context, _ []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
-				return func(yield func(*agent.ResponseUpdate, error) bool) {
-					fn, _ := agent.GetOption(opts, agent.WithTool)
-					_, err := fn.(tool.FuncTool).Call(agent.WithFuncCallID(ctx, "call"), `{}`)
-					if err != nil {
-						yield(nil, err)
-					}
-				}
-			}
-			a := agent.New(agent.ProviderConfig{Run: run, ManagesToolExecution: true}, agent.Config{
-				Tools: []tool.Tool{fn},
-				FunctionMiddlewares: []agent.FunctionInvocationMiddleware{func(next func(context.Context, *agent.FunctionInvocationContext) (any, error), ctx context.Context, invocation *agent.FunctionInvocationContext) (any, error) {
-					invocation.Terminate = true
-					return next(ctx, invocation)
-				}},
-			})
-			_, err := a.RunText(t.Context(), "lookup").Collect()
-			if err == nil || !strings.Contains(err.Error(), "graceful tool termination is not supported") {
-				t.Fatalf("termination error = %v", err)
-			}
-			if toolErr != nil && !errors.Is(err, toolErr) {
-				t.Fatalf("termination masked original error: %v", err)
-			}
-		})
+	if want := []string{"first before", "second before", "replacement", "first after"}; !slices.Equal(order, want) {
+		t.Errorf("order = %v, want %v", order, want)
 	}
 }
 
-func TestWithFuncCallID_PreservesContext(t *testing.T) {
+func TestFunctionInvocationContext_InvokePreservesContext(t *testing.T) {
 	type contextKey struct{}
 	parent, cancel := context.WithCancel(context.WithValue(t.Context(), contextKey{}, "value"))
 	defer cancel()
-	ctx := agent.WithFuncCallID(parent, "call-1")
-	if ctx.Value(contextKey{}) != "value" {
-		t.Error("WithFuncCallID lost a context value")
-	}
-	if ctx.Done() != parent.Done() {
-		t.Error("WithFuncCallID changed the cancellation channel")
-	}
-	cancel()
-	if ctx.Err() != context.Canceled {
-		t.Errorf("context error = %v, want context.Canceled", ctx.Err())
+	fn := functool.MustNew(functool.Config{Name: "lookup"}, func(ctx context.Context, _ struct{}) (string, error) {
+		if ctx.Value(contextKey{}) != "value" || ctx.Done() != parent.Done() {
+			t.Error("tool lost the caller's context")
+		}
+		cancel()
+		return "", ctx.Err()
+	})
+	call := agent.FunctionInvocationContext{Function: fn, CallID: "call-1", Arguments: `{}`}
+	if _, err := call.Invoke(parent, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("Invoke error = %v, want context.Canceled", err)
 	}
 }

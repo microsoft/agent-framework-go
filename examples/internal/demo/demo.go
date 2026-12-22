@@ -48,7 +48,10 @@ func NewLogger(name, description string, metadata ...string) *Logger {
 	return &Logger{}
 }
 
-func (mw *Logger) Run(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+// Hooks returns the agent-run hook that prints input and streamed output.
+func (mw *Logger) Hooks() agent.Hooks { return agent.Hooks{Agent: mw.run} }
+
+func (mw *Logger) run(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 	return func(yield func(*agent.ResponseUpdate, error) bool) {
 		mw.n++
 		fmt.Printf("%s%s===== Run %d =====%s\n\n", colorYellow, colorBold, mw.n, colorReset)

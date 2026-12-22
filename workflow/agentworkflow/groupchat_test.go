@@ -152,7 +152,7 @@ type groupChatDeclarationOnly struct{ tool.SchemaTool }
 func groupChatCountingClient(name string, tools []tool.Tool, first message.Content, final string, calls *atomic.Int32) *agent.Agent {
 	return agent.New(agent.ProviderConfig{
 		ProviderName: "group-chat-mock-client",
-		Middlewares:  []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		RunLoop:      toolautocall.New(toolautocall.Config{}),
 		Run: func(context.Context, []*message.Message, ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 			return func(yield func(*agent.ResponseUpdate, error) bool) {
 				call := calls.Add(1)
