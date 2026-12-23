@@ -45,7 +45,7 @@ func NewMessageIndex(groups []*MessageGroup, tokenCounter TokenCounter) *Message
 		TokenCounter: tokenCounter,
 	}
 	for _, group := range slices.Backward(groups) {
-		if index.lastProcessedMessage == nil && group.Kind != GroupKindSummary && len(group.Messages) > 0 {
+		if index.lastProcessedMessage == nil && group.isRaw() && len(group.Messages) > 0 {
 			index.lastProcessedMessage = group.Messages[len(group.Messages)-1]
 		}
 		if group.TurnIndex != nil {
@@ -68,46 +68,71 @@ func CreateMessageIndex(messages []*message.Message, tokenCounter TokenCounter) 
 	return index
 }
 
-// Update incrementally appends new messages or rebuilds the index when the existing prefix changed.
-//
-// Existing groups and exclusion state are preserved when the previous last processed message is still
-// present. If the message list was replaced or trimmed before that point, the index is rebuilt.
+// Update appends new messages from either the full history or the compacted
+// projection. For partially trimmed histories it looks for the last processed
+// message and rebuilds the index if that boundary was lost.
+// When both histories match, message pointers and IDs distinguish repeated
+// exchanges. If identity is also ambiguous, Update consumes the longer prefix.
 func (index *MessageIndex) Update(messages []*message.Message) {
-	if len(messages) == 0 {
-		index.Groups = nil
-		index.currentTurn = 0
-		index.lastProcessedMessage = nil
+	raw := index.matchingPrefix(messages, (*MessageGroup).isRaw)
+	projected := index.matchingPrefix(messages, (*MessageGroup).isIncluded)
+	match := raw
+	if projected.identities > raw.identities || (projected.identities == raw.identities && projected.length > raw.length) {
+		match = projected
+	}
+	if match.length > 0 {
+		index.appendFromMessages(messages, match.length)
 		return
 	}
-	processedMessageCount := index.includedRawMessageCount()
-	// Locate where the already-processed prefix ends. lastProcessedMessage sits
-	// at index processedMessageCount-1 when nothing earlier was trimmed, so check
-	// that expected position first. Matching only the last occurrence of its
-	// content would latch the boundary onto a later duplicate when a message is
-	// repeated (e.g. a user re-sending "continue"), silently dropping the turns
-	// appended since. Fall back to a search only when the prefix was trimmed.
-	foundIndex := -1
-	if index.lastProcessedMessage != nil {
-		if expected := processedMessageCount - 1; expected >= 0 && expected < len(messages) &&
-			messageContentEqual(messages[expected], index.lastProcessedMessage) {
-			foundIndex = expected
-		} else {
-			for i, message := range slices.Backward(messages) {
-				if messageContentEqual(message, index.lastProcessedMessage) {
-					foundIndex = i
-					break
-				}
+
+	// A partially trimmed history may still contain the previous boundary.
+	if index.lastProcessedMessage != nil && len(messages) > 0 {
+		expected := index.includedRawMessageCount() - 1
+		if expected >= 0 && expected < len(messages) && sameIndexedMessage(messages[expected], index.lastProcessedMessage) {
+			index.appendFromMessages(messages, expected+1)
+			return
+		}
+		for i := len(messages) - 1; i > expected; i-- {
+			if sameIndexedMessage(messages[i], index.lastProcessedMessage) {
+				index.appendFromMessages(messages, i+1)
+				return
 			}
 		}
 	}
-	if foundIndex < 0 || foundIndex+1 < processedMessageCount {
-		index.Groups = nil
-		index.currentTurn = 0
-		index.lastProcessedMessage = nil
-		index.appendFromMessages(messages, 0)
-		return
+	index.Groups = nil
+	index.currentTurn = 0
+	index.lastProcessedMessage = nil
+	index.appendFromMessages(messages, 0)
+}
+
+type prefixMatch struct {
+	length     int
+	identities int
+}
+
+func (index *MessageIndex) matchingPrefix(messages []*message.Message, include func(*MessageGroup) bool) prefixMatch {
+	var match prefixMatch
+	for _, group := range index.Groups {
+		if !include(group) {
+			continue
+		}
+		for _, indexed := range group.Messages {
+			if match.length == len(messages) || !sameIndexedMessage(indexed, messages[match.length]) {
+				return prefixMatch{}
+			}
+			incoming := messages[match.length]
+			if indexed == incoming || (indexed.ID != "" && indexed.ID == incoming.ID) {
+				match.identities++
+			}
+			match.length++
+		}
 	}
-	index.appendFromMessages(messages, foundIndex+1)
+	return match
+}
+
+// A summary and an ordinary reply with identical text occupy different groups.
+func sameIndexedMessage(a, b *message.Message) bool {
+	return a == b || (messageContentEqual(a, b) && isSummaryMessage(a) == isSummaryMessage(b))
 }
 
 func (index *MessageIndex) appendFromMessages(messages []*message.Message, startIndex int) {
@@ -133,7 +158,8 @@ func (index *MessageIndex) appendFromMessages(messages []*message.Message, start
 			index.Groups = append(index.Groups, index.createGroup(GroupKindToolCall, groupMessages, &turnIndex))
 		case msg.Role == message.RoleAssistant && isSummaryMessage(msg):
 			turnIndex := index.currentTurn
-			index.Groups = append(index.Groups, index.createGroup(GroupKindSummary, []*message.Message{msg}, &turnIndex))
+			group := index.AddGroup(GroupKindSummary, []*message.Message{msg}, &turnIndex)
+			group.InputSummary = true
 			i++
 		case msg.Role == message.RoleAssistant && hasOnlyReasoning(msg):
 			lookahead := i + 1
@@ -160,7 +186,7 @@ func (index *MessageIndex) appendFromMessages(messages []*message.Message, start
 			i++
 		}
 	}
-	if len(messages) > 0 {
+	if startIndex < len(messages) {
 		index.lastProcessedMessage = messages[len(messages)-1]
 	}
 }
@@ -308,7 +334,7 @@ func (index *MessageIndex) IncludedNonSystemGroupCount() int {
 
 // RawMessageCount returns the number of original messages represented by the index.
 //
-// Summary groups are excluded from this count because they are generated during compaction.
+// It includes summaries supplied in the input and excludes summaries inserted by compaction.
 func (index *MessageIndex) RawMessageCount() int {
 	var total int
 	for _, group := range index.Groups {

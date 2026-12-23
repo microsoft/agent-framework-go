@@ -16,7 +16,7 @@ const (
 	GroupKindAssistantText
 	// GroupKindToolCall contains an assistant tool call and its matching tool result messages.
 	GroupKindToolCall
-	// GroupKindSummary contains a summary message produced by compaction.
+	// GroupKindSummary contains a marked summary from input or a compaction strategy.
 	GroupKindSummary
 )
 
@@ -30,6 +30,10 @@ const summaryPropertyKey = "_is_summary"
 type MessageGroup struct {
 	// Kind is the kind of this message group.
 	Kind GroupKind
+
+	// InputSummary records that a summary was present in the input history.
+	// Summaries inserted by a compaction strategy leave this false.
+	InputSummary bool `json:",omitzero"`
 
 	// Messages contains the messages in this group.
 	Messages []*message.Message
@@ -81,7 +85,7 @@ func (group *MessageGroup) exclude(reason string) {
 }
 
 func (group *MessageGroup) isRaw() bool {
-	return group.Kind != GroupKindSummary
+	return group.Kind != GroupKindSummary || group.InputSummary
 }
 
 func cloneTurnIndex(turnIndex *int) *int {
