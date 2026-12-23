@@ -2322,3 +2322,35 @@ func TestBuildMessageParam_DataURIImageForwardedAsBase64(t *testing.T) {
 		t.Fatalf("expected data: URIContent image forwarded as a base64 image source, got: %s", body)
 	}
 }
+
+func TestToolUseArgumentsPreserveLargeIntegers(t *testing.T) {
+	bodyCh := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		bodyCh <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, minimalMessageResponse("ok"))
+	}))
+	defer server.Close()
+
+	// 9007199254740993 is 2^53+1, which float64 cannot represent.
+	msgs := []*message.Message{
+		{Role: message.RoleUser, Contents: message.Contents{&message.TextContent{Text: "delete the order"}}},
+		{Role: message.RoleAssistant, Contents: message.Contents{&message.FunctionCallContent{CallID: "toolu_1", Name: "delete_order", Arguments: `{"id":9007199254740993,"nested":{"ids":[1234567890123456789]}}`}}},
+		{Role: message.RoleTool, Contents: message.Contents{&message.FunctionResultContent{CallID: "toolu_1", Result: "done"}}},
+	}
+	if _, err := newTestClient(t, server).Run(t.Context(), msgs).Collect(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	body := string(<-bodyCh)
+	want := `"input":{"id":9007199254740993,"nested":{"ids":[1234567890123456789]}}`
+	if !strings.Contains(body, want) {
+		t.Errorf("request body = %s, want it to contain %s", body, want)
+	}
+}
