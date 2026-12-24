@@ -847,7 +847,24 @@ func inferMediaTypeFromURI(rawURI string) string {
 // format required by genai.
 func toFunctionResponseMap(c *message.FunctionResultContent) (map[string]any, error) {
 	if c.Error != nil {
-		return map[string]any{"error": c.Error.Error()}, nil
+		// A result, when present, already reflects IncludeDetailedErrors, so
+		// send it instead of the raw error.
+		switch r := c.Result.(type) {
+		case nil:
+			return map[string]any{"error": c.Error.Error()}, nil
+		case string:
+			return map[string]any{"error": r}, nil
+		case []byte:
+			return map[string]any{"error": string(r)}, nil
+		case json.RawMessage:
+			return map[string]any{"error": string(r)}, nil
+		default:
+			data, err := json.Marshal(r)
+			if err != nil {
+				return nil, fmt.Errorf("geminiprovider: failed to marshal function result: %w", err)
+			}
+			return map[string]any{"error": string(data)}, nil
+		}
 	}
 	switch r := c.Result.(type) {
 	case map[string]any:

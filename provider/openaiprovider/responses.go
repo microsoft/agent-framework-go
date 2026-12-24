@@ -701,8 +701,10 @@ func responsesBuildMessageParam(msg *message.Message, resp responses.ResponseInp
 				}
 				var outputContent responses.ResponseFunctionCallOutputItemListParam
 
-				if funcResult.Error != nil {
-					// Error case - serialize as text with "Error: " prefix
+				if funcResult.Error != nil && ret == nil {
+					// Error without a result - serialize the error as text with an
+					// "Error: " prefix. A result, when present, already reflects
+					// IncludeDetailedErrors and is sent below instead.
 					resp = append(resp, responseInputItemParamOfFunctionCallOutput(
 						funcResult.CallID,
 						fmt.Sprintf("Error: %v", funcResult.Error),
