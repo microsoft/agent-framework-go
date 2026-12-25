@@ -87,6 +87,16 @@ type MemoryProvider struct {
 // name an existing Foundry memory store. The scope callback is invoked for each run and must
 // return the Foundry memory scope that partitions stored memories, such as a user or tenant
 // identifier. A blank scope is treated as a configuration error and panics when used.
+//
+// Static memories: on the first run of a session for a given project endpoint, store and
+// scope, the provider issues one extra item-less search to fetch the scope's static
+// (user-profile) memories, in addition to any contextual search. The result is cached in
+// the [agent.Session] state and prepended to the contextual memories on every later run,
+// so it lives exactly as long as the session and is never refreshed within it. A failed
+// lookup caches an empty list and is not retried for that session, whereas a canceled
+// caller context leaves the session untouched so a later run fetches again. Without a
+// session nothing is cached and no static lookup is made. [MemoryProvider.EnsureStoredMemoriesDeleted]
+// discards the cached profile for the session it is given.
 func NewMemoryProvider(endpoint string, credential azcore.TokenCredential, memoryStoreName string, scope func(*agent.Session) string, config MemoryProviderConfig) *MemoryProvider {
 	if strings.TrimSpace(endpoint) == "" {
 		panic("endpoint is required")
