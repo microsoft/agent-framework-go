@@ -301,7 +301,7 @@ func sendMsg(session *agent.Session, contextID string, seq iter.Seq2[a2a.Event, 
 				yield(nil, err)
 				return
 			}
-			update := newResponseUpdate(e, e.Metadata, string(e.TaskID), messageID, role, contents)
+			update := newResponseUpdate(e, cloneMetadata(e.Metadata), string(e.TaskID), messageID, role, contents)
 			update.FinishReason = finishReasonForTaskState(e.Status.State)
 			if !forward(update, nil) {
 				return
@@ -322,7 +322,7 @@ func sendMsg(session *agent.Session, contextID string, seq iter.Seq2[a2a.Event, 
 				yield(nil, err)
 				return
 			}
-			update := newResponseUpdate(e, e.Metadata, e.ID, e.ID, agentRole(e.Role), contents)
+			update := newResponseUpdate(e, cloneMetadata(e.Metadata), e.ID, e.ID, agentRole(e.Role), contents)
 			update.FinishReason = "stop"
 			if !forward(update, nil) {
 				return

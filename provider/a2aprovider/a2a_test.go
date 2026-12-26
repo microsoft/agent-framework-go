@@ -2604,6 +2604,100 @@ func TestRunStreamingWithTaskArtifactUpdateEvent_UsesEventMetadata(t *testing.T)
 	}
 }
 
+func TestRunStreamingClonesEventMetadata(t *testing.T) {
+	tests := []struct {
+		name     string
+		event    func() a2a.Event
+		metadata func(a2a.Event) map[string]any
+	}{
+		{
+			name: "TaskStatusUpdateEvent",
+			event: func() a2a.Event {
+				return &a2a.TaskStatusUpdateEvent{
+					TaskID:    a2a.TaskID("task-status-meta"),
+					ContextID: "ctx-status-meta",
+					Metadata:  map[string]any{"event-key": "event-value"},
+					Status:    a2a.TaskStatus{State: a2a.TaskStateWorking},
+				}
+			},
+			metadata: func(e a2a.Event) map[string]any {
+				return e.(*a2a.TaskStatusUpdateEvent).Metadata
+			},
+		},
+		{
+			name: "TaskArtifactUpdateEvent",
+			event: func() a2a.Event {
+				return &a2a.TaskArtifactUpdateEvent{
+					TaskID:    a2a.TaskID("task-artifact-meta"),
+					ContextID: "ctx-artifact-meta",
+					Metadata:  map[string]any{"event-key": "event-value"},
+					Artifact: &a2a.Artifact{
+						ID:    a2a.ArtifactID("artifact-meta"),
+						Parts: a2a.ContentParts{a2a.NewTextPart("Artifact data")},
+					},
+				}
+			},
+			metadata: func(e a2a.Event) map[string]any {
+				return e.(*a2a.TaskArtifactUpdateEvent).Metadata
+			},
+		},
+		{
+			name: "Message",
+			event: func() a2a.Event {
+				return &a2a.Message{
+					ID:        "msg-meta",
+					ContextID: "ctx-msg-meta",
+					Role:      a2a.MessageRoleAgent,
+					Metadata:  map[string]any{"event-key": "event-value"},
+					Parts:     a2a.ContentParts{a2a.NewTextPart("hello")},
+				}
+			},
+			metadata: func(e a2a.Event) map[string]any {
+				return e.(*a2a.Message).Metadata
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			evt := tt.event()
+			transport := &mockA2ATransport{streamingResponseToReturn: evt}
+			a := newTestAgent(transport, agent.Config{})
+
+			var updates []*agent.ResponseUpdate
+			for update, err := range a.RunText(t.Context(), "Check metadata", agent.Stream(true)) {
+				if err != nil {
+					t.Fatalf("error = %v, want nil", err)
+				}
+				updates = append(updates, update)
+			}
+			if len(updates) != 1 {
+				t.Fatalf("len(updates) = %d, want 1", len(updates))
+			}
+
+			props := updates[0].AdditionalProperties
+			if got, ok := props["event-key"]; !ok || got != "event-value" {
+				t.Fatalf("AdditionalProperties[event-key] = %v (ok=%v), want %q", got, ok, "event-value")
+			}
+
+			props["event-key"] = "mutated"
+			props["added"] = "extra"
+
+			rawEvt, ok := updates[0].RawRepresentation.(a2a.Event)
+			if !ok {
+				t.Fatalf("RawRepresentation type = %T, want a2a.Event", updates[0].RawRepresentation)
+			}
+			meta := tt.metadata(rawEvt)
+			if got := meta["event-key"]; got != "event-value" {
+				t.Fatalf("event Metadata[event-key] = %v, want %q", got, "event-value")
+			}
+			if _, exists := meta["added"]; exists {
+				t.Fatalf("event Metadata unexpectedly mutated with added key: %v", meta)
+			}
+		})
+	}
+}
+
 // TestRunStreamingWithTaskArtifactUpdateEvent tests handling of TaskArtifactUpdateEvent
 func TestRunStreamingWithTaskArtifactUpdateEvent(t *testing.T) {
 	const taskID = "task-artifact-123"
