@@ -76,13 +76,35 @@ func (a *propertyAccessor) SetValue(record, value any) error {
 			return fmt.Errorf("vectordata: property %q of type %v cannot be nil", a.info.name, a.info.typ)
 		}
 	}
+	// Verify the entire path is writable before initializing any nil embedded pointers
+	// so failed assignments never leave the record partially mutated.
+	if err := a.checkWritable(root); err != nil {
+		return err
+	}
+	for i, index := range a.index {
+		field := root.Field(index)
+		if i == len(a.index)-1 {
+			field.Set(assignment)
+			return nil
+		}
+		if field.Kind() == reflect.Pointer {
+			if field.IsNil() {
+				field.Set(reflect.New(field.Type().Elem()))
+			}
+			field = field.Elem()
+		}
+		root = field
+	}
+	return fmt.Errorf("vectordata: property %q has no field", a.info.name)
+}
+
+func (a *propertyAccessor) checkWritable(root reflect.Value) error {
 	for i, index := range a.index {
 		field := root.Field(index)
 		if i == len(a.index)-1 {
 			if !field.CanSet() {
 				return fmt.Errorf("vectordata: property %q cannot be assigned; pass a pointer to the record", a.info.name)
 			}
-			field.Set(assignment)
 			return nil
 		}
 		if field.Kind() == reflect.Pointer {
@@ -90,11 +112,35 @@ func (a *propertyAccessor) SetValue(record, value any) error {
 				if !field.CanSet() {
 					return fmt.Errorf("vectordata: property %q has an inaccessible embedded pointer", a.info.name)
 				}
-				field.Set(reflect.New(field.Type().Elem()))
+				return a.checkWritableType(field.Type().Elem(), a.index[i+1:])
 			}
 			field = field.Elem()
 		}
 		root = field
+	}
+	return fmt.Errorf("vectordata: property %q has no field", a.info.name)
+}
+
+func (a *propertyAccessor) checkWritableType(typ reflect.Type, path []int) error {
+	for i, index := range path {
+		sf := typ.Field(index)
+		if i == len(path)-1 {
+			if !sf.IsExported() {
+				return fmt.Errorf("vectordata: property %q cannot be assigned; pass a pointer to the record", a.info.name)
+			}
+			return nil
+		}
+		if sf.Type.Kind() == reflect.Pointer {
+			if !sf.IsExported() {
+				return fmt.Errorf("vectordata: property %q has an inaccessible embedded pointer", a.info.name)
+			}
+			typ = sf.Type.Elem()
+			continue
+		}
+		if !sf.IsExported() {
+			return fmt.Errorf("vectordata: property %q cannot be assigned; pass a pointer to the record", a.info.name)
+		}
+		typ = sf.Type
 	}
 	return fmt.Errorf("vectordata: property %q has no field", a.info.name)
 }
