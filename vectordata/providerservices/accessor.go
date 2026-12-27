@@ -137,7 +137,9 @@ func (a *propertyAccessor) checkWritableType(typ reflect.Type, path []int) error
 			typ = sf.Type.Elem()
 			continue
 		}
-		if !sf.IsExported() {
+		// Unexported anonymous value embeddings only set flagEmbedRO, which
+		// reflect clears when stepping to an exported descendant field.
+		if !sf.IsExported() && !sf.Anonymous {
 			return fmt.Errorf("vectordata: property %q cannot be assigned; pass a pointer to the record", a.info.name)
 		}
 		typ = sf.Type

@@ -409,6 +409,20 @@ func TestPropertyModel_EmbeddedAccess(t *testing.T) {
 	if value, found, err := nestedHidden.Properties[0].Value(&nested); value != "two" || !found || err != nil {
 		t.Fatalf("initialized nested inaccessible pointer = %v, %v, %v", value, found, err)
 	}
+
+	type HiddenValueOuter struct{ hiddenFields }
+	type hiddenValueRecord struct{ *HiddenValueOuter }
+	hiddenValue, err := buildModel[string, hiddenValueRecord](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var valueRecord hiddenValueRecord
+	if err := hiddenValue.Properties[0].SetValue(&valueRecord, "one"); err != nil {
+		t.Fatalf("SetValue through unexported value embedding failed: %v", err)
+	}
+	if valueRecord.HiddenValueOuter == nil || valueRecord.ID != "one" {
+		t.Fatalf("unexported value embedding assignment = %+v", valueRecord)
+	}
 }
 
 func TestBuild_Tags(t *testing.T) {
