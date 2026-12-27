@@ -293,6 +293,11 @@ func toUsageDetails(usage anthropic.Usage) message.UsageDetails {
 	return details
 }
 
+// reasoningBlockTypeKey records in AdditionalProperties that a reasoning content
+// came from a thinking block. Models that omit thinking text by default return
+// only a signature, which is otherwise indistinguishable from redacted thinking.
+const reasoningBlockTypeKey = "anthropic_reasoning_block_type"
+
 func (a *client) buildBlock(index int, v any, contents message.Contents, functions map[int]*message.FunctionCallContent) message.Contents {
 	switch v := v.(type) {
 	case anthropic.TextBlock:
@@ -308,7 +313,8 @@ func (a *client) buildBlock(index int, v any, contents message.Contents, functio
 			ProtectedData: v.Signature,
 			Text:          v.Thinking,
 			ContentHeader: message.ContentHeader{
-				RawRepresentation: v,
+				AdditionalProperties: map[string]any{reasoningBlockTypeKey: "thinking"},
+				RawRepresentation:    v,
 			},
 		})
 	case anthropic.RedactedThinkingBlock:
@@ -901,10 +907,11 @@ func buildMessageParam(msg *message.Message) (anthropic.MessageParam, error) {
 			// Replay a prior assistant thinking block so its signature travels
 			// back with the request (Anthropic emits reasoning before the rest of
 			// the turn, so it is appended in iteration order). A redacted block
-			// carries only ProtectedData; skip streamed partials that never
+			// carries only ProtectedData, and so does a thinking block whose text
+			// was omitted, which is marked when parsed; skip streamed partials that never
 			// received a signature to avoid sending an invalid unsigned block.
 			switch {
-			case c.Text != "" && c.ProtectedData != "":
+			case c.ProtectedData != "" && (c.Text != "" || c.AdditionalProperties[reasoningBlockTypeKey] == "thinking"):
 				content = append(content, anthropic.NewThinkingBlock(c.ProtectedData, c.Text))
 			case c.Text == "" && c.ProtectedData != "":
 				content = append(content, anthropic.NewRedactedThinkingBlock(c.ProtectedData))
