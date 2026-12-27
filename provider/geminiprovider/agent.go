@@ -488,13 +488,25 @@ func buildRequestParts(msg *message.Message, callIDToName map[string]string) ([]
 					return nil, fmt.Errorf("geminiprovider: failed to unmarshal function call arguments: %w", err)
 				}
 			}
-			parts = append(parts, &genai.Part{
+			part := &genai.Part{
 				FunctionCall: &genai.FunctionCall{
 					ID:   c.CallID,
 					Name: c.Name,
 					Args: args,
 				},
-			})
+			}
+			// buildResponsePart surfaces the signature of a function call as the
+			// reasoning content before it, which coalescing can merge into a thought
+			// summary. Gemini 3 requires the signature on the functionCall part, so
+			// move it back.
+			if n := len(parts); n > 0 && parts[n-1].Thought && len(parts[n-1].ThoughtSignature) > 0 {
+				thought := parts[n-1]
+				part.ThoughtSignature, thought.ThoughtSignature = thought.ThoughtSignature, nil
+				if thought.Text == "" {
+					parts = parts[:n-1]
+				}
+			}
+			parts = append(parts, part)
 		case *message.FunctionResultContent:
 			name, ok := callIDToName[c.CallID]
 			if c.CallID == "" || !ok || name == "" {
