@@ -25,6 +25,7 @@ import (
 	"github.com/microsoft/agent-framework-go/provider/openaiprovider"
 	"github.com/microsoft/agent-framework-go/tool"
 	"github.com/microsoft/agent-framework-go/tool/functool"
+	"github.com/microsoft/agent-framework-go/tool/hostedtool"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 )
@@ -3268,6 +3269,31 @@ func TestChatAuthorNameEmpty_NonStreaming(t *testing.T) {
 // A structured (non-string) function-tool result — e.g. a struct returned by a
 // typed functool — must be JSON-encoded in the request, not rendered with Go's
 // %v, which would send an unparseable representation like "{Paris 20}" to the model.
+// A web search tool without properties must still turn web search on.
+func TestChatWebSearchTool_EnablesWebSearch(t *testing.T) {
+	const output = `{"id":"x","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`
+	tests := []struct {
+		name  string
+		props map[string]any
+		want  string
+	}{
+		{"default", nil, `{"search_context_size":"medium"}`},
+		{"context size", map[string]any{"search_context_size": "low"}, `{"search_context_size":"low"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := `{"messages":[{"role":"user","content":"hello"}],"model":"gpt-4o-mini","web_search_options":` + tt.want + `}`
+			server := newTestServer(t, input, output)
+			defer server.Close()
+
+			webSearch := &hostedtool.WebSearch{AdditionalProperties: tt.props}
+			if _, err := newTestClient(server).RunText(t.Context(), "hello", agent.WithTool(webSearch)).Collect(); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+		})
+	}
+}
+
 func TestChatToolResult_StructSerializedAsJSON_NonStreaming(t *testing.T) {
 	capturedCh := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
