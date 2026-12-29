@@ -1702,6 +1702,59 @@ func TestAssistantRedactedReasoningReplayedAsRedactedThinkingBlock(t *testing.T)
 	}
 }
 
+// Models that omit thinking text by default return a signature with an empty
+// thinking field. It must be replayed as a thinking block, not as redacted data.
+func TestOmittedThinkingReplayedAsThinkingBlock(t *testing.T) {
+	const response = `{"id":"m1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig123"},{"type":"text","text":"hello"}],"model":"test-model","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	const stream = "event: message_start\n" + `data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"test-model","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n" +
+		"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}` + "\n\n" +
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}` + "\n\n" +
+		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: content_block_start\n" + `data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello"}}` + "\n\n" +
+		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":1}` + "\n\n" +
+		"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}` + "\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", streaming), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, stream)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, response)
+			}))
+			defer server.Close()
+
+			resp, err := newTestClient(t, server).RunText(t.Context(), "hi", agent.Stream(streaming)).Collect()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Round-trip through JSON, as a persisted session does.
+			data, err := json.Marshal(resp.Messages)
+			if err != nil {
+				t.Fatalf("marshal messages: %v", err)
+			}
+			var msgs []*message.Message
+			if err := json.Unmarshal(data, &msgs); err != nil {
+				t.Fatalf("unmarshal messages: %v", err)
+			}
+
+			blocks := assistantBlocksFromRequest(t, msgs)
+			if len(blocks) != 2 {
+				t.Fatalf("assistant content blocks = %d, want 2 (%#v)", len(blocks), blocks)
+			}
+			if blocks[0]["type"] != "thinking" || blocks[0]["thinking"] != "" || blocks[0]["signature"] != "sig123" {
+				t.Errorf("first block = %#v, want a thinking block with empty text and signature %q", blocks[0], "sig123")
+			}
+		})
+	}
+}
+
 func TestAssistantUnsignedReasoningIsSkipped(t *testing.T) {
 	msgs := []*message.Message{
 		{Role: message.RoleUser, Contents: message.Contents{&message.TextContent{Text: "hi"}}},
