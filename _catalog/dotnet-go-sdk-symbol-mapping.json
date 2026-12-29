@@ -20313,8 +20313,8 @@
               "workflow.Executor.SetCrossRunShareable",
               "workflow.Executor.Bind"
             ],
-            "status": "adapted",
-            "note": "Go uses an ordinary (result, error) function with cancellation in *Context instead of ValueTask; configure executor policy fields before binding."
+            "status": "partial",
+            "note": "Go uses an ordinary (result, error) function with cancellation in *Context instead of ValueTask; configure executor policy fields before binding. Go advertises a shared binding and concurrent support only when CrossRunShareable is set; the upstream callable binding advertises non-shared and concurrent support regardless of threadsafe."
           },
           "BindAsExecutor<TInput, TOutput>(Func<TInput, IWorkflowContext, CancellationToken, TOutput>, string, ExecutorOptions, bool) -> ExecutorBinding": {
             "go": "workflow.NewExecutor(id, handler).SetCrossRunShareable(threadsafe).Bind()",
@@ -20355,8 +20355,8 @@
               "workflow.Executor.SetCrossRunShareable",
               "workflow.Executor.Bind"
             ],
-            "status": "adapted",
-            "note": "An ordinary Go function returning a result and optional error replaces ValueTask; *Context is first and options become executor fields."
+            "status": "partial",
+            "note": "An ordinary Go function returning a result and optional error replaces ValueTask; *Context is first and options become executor fields. Go advertises a shared binding and concurrent support only when CrossRunShareable is set; the upstream callable binding advertises non-shared and concurrent support regardless of threadsafe."
           },
           "BindAsExecutor<TInput, TOutput>(Func<TInput, TOutput>, string, ExecutorOptions?, bool) -> ExecutorBinding": {
             "go": "executor := workflow.NewExecutor(\"executor\", func(input string) string { return input }); executor.AutoSendMessageHandlerResultObject = new(true); executor.AutoYieldOutputHandlerResultObject = new(true); executor.CrossRunShareable = true; executor.Bind()",
@@ -20407,8 +20407,8 @@
               "workflow.Executor.SetCrossRunShareable",
               "workflow.Executor.Bind"
             ],
-            "status": "adapted",
-            "note": "Compose NewExecutor and Bind for a no-result typed function with *Context first; options are executor fields."
+            "status": "partial",
+            "note": "Compose NewExecutor and Bind for a no-result typed function with *Context first; options are executor fields. Go advertises a shared binding and concurrent support only when CrossRunShareable is set; the upstream callable binding advertises non-shared and concurrent support regardless of threadsafe."
           },
           "BindAsExecutor<TInput>(Action<TInput>, string, ExecutorOptions?, bool) -> ExecutorBinding": {
             "go": "executor := workflow.NewExecutor(\"executor\", func(input string) {}); executor.CrossRunShareable = true; executor.Bind()",
@@ -20482,7 +20482,7 @@
               "workflow.BindNewExecutorFunc"
             ],
             "status": "adapted",
-            "note": "Go requires an explicit ID instead of a CLR type-derived default; the adapter reverses the factory's ID/session argument order."
+            "note": "Go requires an explicit ID instead of a CLR type-derived default; the adapter reverses the factory's ID/session argument order. The .NET configured binding advertises concurrent reuse; Go defaults SupportsConcurrentSharedExecution to false and callers may set it when the factory is safe for concurrent use."
           },
           "BindExecutor<TExecutor>(Func<string, string, ValueTask<TExecutor>>, string) -> ExecutorBinding": {
             "go": "binding := workflow.BindNewExecutorFunc(\"executor\", func(sessionID, executorID string) (*workflow.Executor, error) { return workflow.NewExecutor(executorID, func(string) {}), nil }); binding.SupportsConcurrentSharedExecution = true",
@@ -20507,7 +20507,7 @@
               "workflow.BindNewExecutorFunc"
             ],
             "status": "adapted",
-            "note": "The obsolete factory alias becomes BindNewExecutorFunc with an explicit ID and reversed callback argument order."
+            "note": "The obsolete factory alias becomes BindNewExecutorFunc with an explicit ID and reversed callback argument order. The .NET configured binding advertises concurrent reuse; Go defaults SupportsConcurrentSharedExecution to false and callers may set it."
           },
           "ConfigureFactory<TExecutor>(Func<string, string, ValueTask<TExecutor>>, string) -> ExecutorBinding": {
             "go": "workflow.BindNewExecutorFunc(id, func(sessionID, executorID string) (*workflow.Executor, error) { return factory(executorID, sessionID) })",
@@ -20515,7 +20515,7 @@
               "workflow.BindNewExecutorFunc"
             ],
             "status": "adapted",
-            "note": "BindNewExecutorFunc covers the explicit-ID factory alias; its callback takes session ID before executor ID."
+            "note": "BindNewExecutorFunc covers the explicit-ID factory alias; its callback takes session ID before executor ID. The .NET configured binding advertises concurrent reuse; Go defaults SupportsConcurrentSharedExecution to false and callers may set it."
           },
           "ConfigureSubWorkflow(Workflow, string, ExecutorOptions) -> ExecutorBinding": {
             "go": "inproc.BindSubworkflowAsExecutor(wf, id, inproc.SubworkflowConfig{})",
