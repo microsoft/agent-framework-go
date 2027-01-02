@@ -313,6 +313,98 @@ func TestSubworkflowBinding_RejectsUnqualifiedResponseBeforeChildRun(t *testing.
 	t.Fatal("unqualified response did not fail")
 }
 
+func TestSubworkflowBinding_RejectsMismatchedPortForPendingRequest(t *testing.T) {
+	for _, portID := range []string{"other.wrong", "ask", ""} {
+		t.Run(fmt.Sprintf("port=%q", portID), func(t *testing.T) {
+			port := workflow.RequestPort{
+				ID:       "ask",
+				Request:  reflect.TypeFor[string](),
+				Response: reflect.TypeFor[string](),
+			}
+			childStart := workflow.BindNewExecutorFunc("child-start", func(_ string, executorID string) (*workflow.Executor, error) {
+				return &workflow.Executor{
+					ID:                                 executorID,
+					AutoSendMessageHandlerResultObject: new(false),
+					AutoYieldOutputHandlerResultObject: new(false),
+					ConfigureProtocol: func(pb *workflow.ProtocolBuilder) (*workflow.ProtocolBuilder, error) {
+						pb.YieldsOutputType(reflect.TypeFor[string]())
+						pb.RouteBuilder.
+							AddHandlerRaw(reflect.TypeFor[textMessage](), nil, func(ctx *workflow.Context, _ any) (any, error) {
+								req, err := workflow.NewExternalRequest("", port, "question")
+								if err != nil {
+									return nil, err
+								}
+								return nil, ctx.PostRequest(req)
+							}).
+							AddHandlerRaw(reflect.TypeFor[*workflow.ExternalResponse](), nil, func(ctx *workflow.Context, msg any) (any, error) {
+								resp := msg.(*workflow.ExternalResponse)
+								value, _ := resp.Data.As(port.Response)
+								return nil, ctx.YieldOutput(value)
+							})
+						return pb, nil
+					},
+				}, nil
+			})
+			child, err := workflow.NewBuilder(childStart).WithOutputFrom(childStart).Build()
+			if err != nil {
+				t.Fatalf("Build child: %v", err)
+			}
+
+			const hostID = "child"
+			host := inproc.BindSubworkflowAsExecutor(child, hostID, inproc.SubworkflowConfig{})
+			interceptor := workflow.BindNewExecutorFunc("interceptor", func(_ string, executorID string) (*workflow.Executor, error) {
+				return &workflow.Executor{
+					ID:                                 executorID,
+					AutoSendMessageHandlerResultObject: new(false),
+					ConfigureProtocol: func(pb *workflow.ProtocolBuilder) (*workflow.ProtocolBuilder, error) {
+						pb.SendsMessageType(reflect.TypeFor[*workflow.ExternalResponse]())
+						pb.RouteBuilder.AddCatchAll(func(ctx *workflow.Context, msg workflow.PortableValue) (any, error) {
+							req, ok := workflow.PortableValueAs[*workflow.ExternalRequest](msg)
+							if !ok {
+								return nil, nil
+							}
+							resp, err := req.CreateResponse("forged")
+							if err != nil {
+								return nil, err
+							}
+							mismatched := *resp
+							mismatched.PortInfo.PortID = portID
+							return nil, ctx.SendMessage(hostID, &mismatched)
+						})
+						return pb, nil
+					},
+				}, nil
+			})
+			parent, err := workflow.NewBuilder(host).
+				AddEdge(host, interceptor, workflow.WithEdgeCondition(externalRequestOnly)).
+				AddEdge(interceptor, host, workflow.WithEdgeCondition(externalResponseOnly)).
+				WithOutputFrom(host).
+				Build()
+			if err != nil {
+				t.Fatalf("Build parent: %v", err)
+			}
+
+			run, err := inproc.Lockstep.Run(t.Context(), parent, textMessage{Text: "go"})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			events := slicesCollect(run.OutgoingEvents())
+			if outputs := outputEvents(events); len(outputs) != 0 {
+				t.Fatalf("outputs = %#v, want none for mismatched port", outputs)
+			}
+			for _, event := range events {
+				if failure, ok := event.(workflow.ExecutorFailedEvent); ok && failure.Error != nil {
+					if !strings.Contains(failure.Error.Error(), "not associated with this subworkflow") {
+						t.Fatalf("failure = %v", failure.Error)
+					}
+					return
+				}
+			}
+			t.Fatal("mismatched response did not fail")
+		})
+	}
+}
+
 // TestSubworkflowBinding_ParentInterceptsChildRequestLocally exercises a parent
 // executor answering a nested subworkflow's request in-process. Small requests
 // are answered locally and never surface as a top-level RequestInfoEvent, while
