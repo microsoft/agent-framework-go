@@ -419,6 +419,18 @@ func TestGroupChatWorkflowBuilder_ManagerReselectingJustSpokeSpeakerCompletes(t 
 	if got := collectGroupChatOutputTexts(events); !slices.Equal(got, []string{"hello", "from-a"}) {
 		t.Fatalf("output transcript = %v, want [hello from-a]", got)
 	}
+	var outputEvents []workflow.OutputEvent
+	for _, event := range events {
+		if output, ok := event.(workflow.OutputEvent); ok {
+			outputEvents = append(outputEvents, output)
+		}
+	}
+	if len(outputEvents) != 1 {
+		t.Fatalf("output event count = %d, want 1", len(outputEvents))
+	}
+	if messages, ok := outputEvents[0].Output.([]*message.Message); !ok || messages == nil {
+		t.Fatalf("output event payload = %#v, want non-nil []*message.Message", outputEvents[0].Output)
+	}
 }
 
 func TestGroupChatWorkflowBuilder_WithNameOnlySetsWorkflowName(t *testing.T) {
