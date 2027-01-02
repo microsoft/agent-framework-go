@@ -114,7 +114,7 @@ func saveState(opts []agent.Option, s state) {
 	if !ok {
 		return
 	}
-	session.Set(stateKey, s)
+	session.Set(stateKey, normalizedState(s))
 }
 
 // New creates a tool-approval middleware that wraps agent runs with
@@ -404,8 +404,13 @@ func removeConsumedApprovalResponses(messages []*message.Message) []*message.Mes
 }
 
 func normalizedState(s state) state {
+	s.Rules = slices.Clone(s.Rules)
+	s.CollectedApprovalResponses = slices.Clone(s.CollectedApprovalResponses)
+	s.QueuedApprovalRequests = slices.Clone(s.QueuedApprovalRequests)
 	if s.SurfacedApprovalRequests == nil {
 		s.SurfacedApprovalRequests = make(map[string]*message.ToolApprovalRequestContent)
+	} else {
+		s.SurfacedApprovalRequests = maps.Clone(s.SurfacedApprovalRequests)
 	}
 	return s
 }

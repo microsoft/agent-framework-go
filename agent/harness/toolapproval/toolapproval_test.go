@@ -3014,3 +3014,160 @@ func TestToolApproval_DuplicateResponseHonoredOnce(t *testing.T) {
 		t.Fatalf("expected first approval response to win, got approved=%v reason=%q", responses[0].Approved, responses[0].Reason)
 	}
 }
+
+func TestToolApproval_FailedRunPreservesSurfacedApprovalForRetry(t *testing.T) {
+	t.Run("inner_run_error", func(t *testing.T) {
+		var innerCallMessages []*message.Message
+		failNext := false
+		runner := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			return func(yield func(*agent.ResponseUpdate, error) bool) {
+				if failNext {
+					yield(nil, errors.New("transient failure"))
+					return
+				}
+				if len(approvalResponsesFromMessages(messages)) == 0 {
+					yield(&agent.ResponseUpdate{
+						Role: message.RoleAssistant,
+						Contents: []message.Content{
+							&message.ToolApprovalRequestContent{
+								RequestID: "r1",
+								ToolCall: &message.FunctionCallContent{
+									CallID:    "c1",
+									Name:      "deploy",
+									Arguments: `{"env":"prod"}`,
+								},
+							},
+						},
+					}, nil)
+					return
+				}
+				innerCallMessages = messages
+				yield(&agent.ResponseUpdate{
+					Role:     message.RoleAssistant,
+					Contents: []message.Content{&message.TextContent{Text: "done"}},
+				}, nil)
+			}
+		}
+
+		session := agenttest.CreateSession()
+		mw := toolapproval.New(toolapproval.Config{})
+		req := firstApprovalRequest(t, collectUpdates(t, mw, runner, []*message.Message{
+			{Role: message.RoleUser, Contents: []message.Content{&message.TextContent{Text: "go"}}},
+		}, agent.WithSession(session)))
+
+		failNext = true
+		var gotErr error
+		for _, err := range mw.Agent(runner, t.Context(), []*message.Message{
+			{Role: message.RoleUser, Contents: []message.Content{req.CreateResponse(true, "approved")}},
+		}, agent.WithSession(session)) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		if gotErr == nil {
+			t.Fatal("expected error from failing inner run")
+		}
+
+		failNext = false
+		collectUpdates(t, mw, runner, []*message.Message{
+			{Role: message.RoleUser, Contents: []message.Content{req.CreateResponse(true, "approved")}},
+		}, agent.WithSession(session))
+
+		responses := approvalResponsesFromMessages(innerCallMessages)
+		if len(responses) != 1 {
+			t.Fatalf("retry approval response count = %d, want 1", len(responses))
+		}
+		if responses[0].RequestID != "r1" || !responses[0].Approved || responses[0].Reason != "approved" {
+			t.Fatalf("retry approval response = %#v, want approved r1", responses[0])
+		}
+	})
+
+	t.Run("auto_approval_rule_error", func(t *testing.T) {
+		var innerCallMessages []*message.Message
+		turn := 0
+		failRule := false
+		runner := func(_ context.Context, messages []*message.Message, _ ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+			return func(yield func(*agent.ResponseUpdate, error) bool) {
+				turn++
+				if turn == 1 {
+					yield(&agent.ResponseUpdate{
+						Role: message.RoleAssistant,
+						Contents: []message.Content{
+							&message.ToolApprovalRequestContent{
+								RequestID: "r1",
+								ToolCall: &message.FunctionCallContent{
+									CallID:    "c1",
+									Name:      "deploy",
+									Arguments: `{"env":"prod"}`,
+								},
+							},
+						},
+					}, nil)
+					return
+				}
+				if turn == 2 {
+					yield(&agent.ResponseUpdate{
+						Role: message.RoleAssistant,
+						Contents: []message.Content{
+							&message.ToolApprovalRequestContent{
+								RequestID: "r2",
+								ToolCall: &message.FunctionCallContent{
+									CallID:    "c2",
+									Name:      "notify",
+									Arguments: `{}`,
+								},
+							},
+						},
+					}, nil)
+					return
+				}
+				innerCallMessages = messages
+				yield(&agent.ResponseUpdate{
+					Role:     message.RoleAssistant,
+					Contents: []message.Content{&message.TextContent{Text: "done"}},
+				}, nil)
+			}
+		}
+
+		session := agenttest.CreateSession()
+		mw := toolapproval.New(toolapproval.Config{
+			AutoApprovalRules: []toolapproval.AutoApprovalRule{
+				func(_ context.Context, _ *toolapproval.ToolAutoApprovalRuleContext) (bool, error) {
+					if failRule {
+						return false, errors.New("rule failed")
+					}
+					return false, nil
+				},
+			},
+		})
+		req := firstApprovalRequest(t, collectUpdates(t, mw, runner, []*message.Message{
+			{Role: message.RoleUser, Contents: []message.Content{&message.TextContent{Text: "go"}}},
+		}, agent.WithSession(session)))
+
+		failRule = true
+		var gotErr error
+		for _, err := range mw.Agent(runner, t.Context(), []*message.Message{
+			{Role: message.RoleUser, Contents: []message.Content{req.CreateResponse(true, "approved")}},
+		}, agent.WithSession(session)) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		if gotErr == nil {
+			t.Fatal("expected error from failing auto-approval rule")
+		}
+
+		failRule = false
+		collectUpdates(t, mw, runner, []*message.Message{
+			{Role: message.RoleUser, Contents: []message.Content{req.CreateResponse(true, "approved")}},
+		}, agent.WithSession(session))
+
+		responses := approvalResponsesFromMessages(innerCallMessages)
+		if len(responses) != 1 {
+			t.Fatalf("retry approval response count = %d, want 1", len(responses))
+		}
+		if responses[0].RequestID != "r1" || !responses[0].Approved || responses[0].Reason != "approved" {
+			t.Fatalf("retry approval response = %#v, want approved r1", responses[0])
+		}
+	})
+}
