@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1440,6 +1441,78 @@ func TestResponseWithFunctionCallThoughtSignature(t *testing.T) {
 	}
 	if reasoningIdx >= callIdx {
 		t.Errorf("TextReasoningContent (index %d) must precede FunctionCallContent (index %d)", reasoningIdx, callIdx)
+	}
+}
+
+// TestFunctionCallThoughtSignatureRoundTrip verifies that the model turn goes
+// back with each thought signature on the part that carried it. Gemini 3 rejects
+// a functionCall part that lost its signature.
+func TestFunctionCallThoughtSignatureRoundTrip(t *testing.T) {
+	const (
+		thought       = `{"thought":true,"text":"I need the weather."}`
+		signedThought = `{"thought":true,"text":"I need the weather.","thoughtSignature":"c2lnbmF0dXJlLUM="}`
+		text          = `{"text":"Let me check."}`
+		paris         = `{"functionCall":{"id":"call-1","name":"get_weather","args":{"city":"Paris"}}}`
+		signedParis   = `{"thoughtSignature":"c2lnbmF0dXJlLUE=","functionCall":{"id":"call-1","name":"get_weather","args":{"city":"Paris"}}}`
+		rome          = `{"functionCall":{"id":"call-2","name":"get_weather","args":{"city":"Rome"}}}`
+		signedRome    = `{"thoughtSignature":"c2lnbmF0dXJlLUI=","functionCall":{"id":"call-2","name":"get_weather","args":{"city":"Rome"}}}`
+	)
+	for _, tt := range []struct {
+		name  string
+		parts []string
+	}{
+		{"single call", []string{signedParis}},
+		{"parallel calls with one signature", []string{signedParis, rome}},
+		{"parallel calls with two signatures", []string{signedParis, signedRome}},
+		{"after thought summary", []string{thought, signedParis}},
+		{"after signed thought", []string{signedThought, signedParis}},
+		{"after text", []string{text, signedParis}},
+		{"signature not on the call", []string{signedThought, text, paris}},
+	} {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/streaming=%t", tt.name, streaming), func(t *testing.T) {
+				response := func(parts string) string {
+					return fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[%s]}}]}`, parts)
+				}
+				contentType, body := "application/json", response(strings.Join(tt.parts, ","))
+				if streaming {
+					contentType, body = "text/event-stream", ""
+					for _, part := range tt.parts {
+						body += "data: " + response(part) + "\n\n"
+					}
+				}
+				bodyCh := make(chan []byte, 2)
+				server := httptest.NewServer(captureAndRespond(t, bodyCh, contentType, body))
+				defer server.Close()
+
+				a := newTestClient(t, server)
+				session, err := a.CreateSession(t.Context())
+				if err != nil {
+					t.Fatalf("CreateSession: %v", err)
+				}
+				// The second run replays the model turn of the first one.
+				for range 2 {
+					if _, err := a.RunText(t.Context(), "Weather?", agent.WithSession(session), agent.Stream(streaming)).Collect(); err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+				}
+
+				<-bodyCh
+				var got struct {
+					Contents []struct{ Parts []any }
+				}
+				if err := json.Unmarshal(<-bodyCh, &got); err != nil {
+					t.Fatalf("unmarshal request body: %v", err)
+				}
+				var want []any
+				if err := json.Unmarshal([]byte("["+strings.Join(tt.parts, ",")+"]"), &want); err != nil {
+					t.Fatalf("unmarshal response parts: %v", err)
+				}
+				if len(got.Contents) < 2 || !reflect.DeepEqual(got.Contents[1].Parts, want) {
+					t.Errorf("contents = %v, want model parts %v", got.Contents, want)
+				}
+			})
+		}
 	}
 }
 
