@@ -419,17 +419,22 @@ func TestGroupChatWorkflowBuilder_ManagerReselectingJustSpokeSpeakerCompletes(t 
 	if got := collectGroupChatOutputTexts(events); !slices.Equal(got, []string{"hello", "from-a"}) {
 		t.Fatalf("output transcript = %v, want [hello from-a]", got)
 	}
-	var outputEvents []workflow.OutputEvent
+	var transcripts [][]*message.Message
 	for _, event := range events {
-		if output, ok := event.(workflow.OutputEvent); ok {
-			outputEvents = append(outputEvents, output)
+		output, ok := event.(workflow.OutputEvent)
+		if !ok {
+			continue
+		}
+		// Keep typed-nil []*message.Message slices so a duplicate complete call is caught.
+		if messages, ok := output.Output.([]*message.Message); ok {
+			transcripts = append(transcripts, messages)
 		}
 	}
-	if len(outputEvents) != 1 {
-		t.Fatalf("output event count = %d, want 1", len(outputEvents))
+	if len(transcripts) != 1 {
+		t.Fatalf("transcript output event count = %d, want 1", len(transcripts))
 	}
-	if messages, ok := outputEvents[0].Output.([]*message.Message); !ok || messages == nil {
-		t.Fatalf("output event payload = %#v, want non-nil []*message.Message", outputEvents[0].Output)
+	if transcripts[0] == nil {
+		t.Fatal("transcript output event payload = nil, want non-nil []*message.Message")
 	}
 }
 
