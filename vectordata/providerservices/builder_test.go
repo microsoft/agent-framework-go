@@ -390,6 +390,39 @@ func TestPropertyModel_EmbeddedAccess(t *testing.T) {
 	if value, found, err := hidden.Properties[0].Value(&inaccessible); value != "two" || !found || err != nil {
 		t.Fatalf("initialized inaccessible pointer = %v, %v, %v", value, found, err)
 	}
+
+	type NestedMiddle struct{ *hiddenFields }
+	type NestedOuter struct{ *NestedMiddle }
+	type nestedHiddenRecord struct{ *NestedOuter }
+	nestedHidden, err := buildModel[string, nestedHiddenRecord](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nested nestedHiddenRecord
+	if err := nestedHidden.Properties[0].SetValue(&nested, "one"); err == nil || nested.NestedOuter != nil {
+		t.Fatalf("nested inaccessible pointer mutated outer record: %+v, %v", nested, err)
+	}
+	nested.NestedOuter = &NestedOuter{NestedMiddle: &NestedMiddle{hiddenFields: &hiddenFields{ID: "one"}}}
+	if err := nestedHidden.Properties[0].SetValue(&nested, "two"); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := nestedHidden.Properties[0].Value(&nested); value != "two" || !found || err != nil {
+		t.Fatalf("initialized nested inaccessible pointer = %v, %v, %v", value, found, err)
+	}
+
+	type HiddenValueOuter struct{ hiddenFields }
+	type hiddenValueRecord struct{ *HiddenValueOuter }
+	hiddenValue, err := buildModel[string, hiddenValueRecord](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var valueRecord hiddenValueRecord
+	if err := hiddenValue.Properties[0].SetValue(&valueRecord, "one"); err != nil {
+		t.Fatalf("SetValue through unexported value embedding failed: %v", err)
+	}
+	if valueRecord.HiddenValueOuter == nil || valueRecord.ID != "one" {
+		t.Fatalf("unexported value embedding assignment = %+v", valueRecord)
+	}
 }
 
 func TestBuild_Tags(t *testing.T) {
