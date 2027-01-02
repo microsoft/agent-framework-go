@@ -612,8 +612,11 @@ func buildMessageParam(msg *message.Message) ([]openai.ChatCompletionMessagePara
 		var messages []openai.ChatCompletionMessageParamUnion
 		for _, c := range msg.Contents {
 			if funcResult, ok := c.(*message.FunctionResultContent); ok {
+				// Send the result built by the tool invocation; it already reflects
+				// IncludeDetailedErrors. Fall back to the raw error only when there
+				// is no result.
 				ret := funcResult.Result
-				if funcResult.Error != nil {
+				if ret == nil && funcResult.Error != nil {
 					ret = funcResult.Error
 				}
 				messages = append(messages, openai.ToolMessage(toolResultText(ret), funcResult.CallID))
