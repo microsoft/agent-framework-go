@@ -224,6 +224,53 @@ func TestTruncateHeadTail_MultiByteRuneBoundaries(t *testing.T) {
 	}
 }
 
+func TestTruncateHeadTail_UnalignedMultiByteTailStaysWithinCap(t *testing.T) {
+	// The one-byte prefix puts every rune off a 4-byte boundary, so the tail
+	// cut falls inside a rune. That rune must be dropped, not kept whole.
+	input := "x" + strings.Repeat("🔥", 50)
+	const capBytes = 42
+	got, truncated := truncateHeadTail(input, capBytes)
+	if !truncated || !utf8.ValidString(got) {
+		t.Fatalf("truncation = %q, %v", got, truncated)
+	}
+	first, last := strings.IndexByte(got, '\n'), strings.LastIndexByte(got, '\n')
+	if first < 0 || last <= first {
+		t.Fatalf("missing truncation marker: %q", got)
+	}
+	head, tail := got[:first], got[last+1:]
+	if retained := len(head) + len(tail); retained > capBytes {
+		t.Fatalf("retained bytes=%d (head %d, tail %d), want <=%d", retained, len(head), len(tail), capBytes)
+	}
+	if !strings.HasSuffix(input, tail) {
+		t.Fatalf("tail %q is not a suffix of the input", tail)
+	}
+	wantMarker := fmt.Sprintf("[... truncated %d bytes ...]", len(input)-len(head)-len(tail))
+	if marker := got[first+1 : last]; marker != wantMarker {
+		t.Fatalf("marker = %q, want %q", marker, wantMarker)
+	}
+}
+
+func TestTakeSuffixByBytes(t *testing.T) {
+	tests := []struct {
+		data     string
+		maxBytes int
+		want     string
+	}{
+		{"abcdef", 3, "def"},
+		{"abc", 5, "abc"},
+		{"abc", 0, ""},
+		{"a🔥", 4, "🔥"},
+		{"a🔥", 3, ""},
+		{"a🔥b", 4, "b"},
+		{"a🔥b", 5, "🔥b"},
+	}
+	for _, tt := range tests {
+		if got := takeSuffixByBytes(tt.data, tt.maxBytes); got != tt.want {
+			t.Errorf("takeSuffixByBytes(%q, %d) = %q, want %q", tt.data, tt.maxBytes, got, tt.want)
+		}
+	}
+}
+
 func TestTruncateHeadTail_NonASCIIBoundary(t *testing.T) {
 	got, _ := truncateHeadTail("AAAA🔥BBBBCCCC🔥DDDD", 8)
 	if strings.ContainsRune(got, '\uFFFD') {

@@ -553,14 +553,12 @@ func takeSuffixByBytes(data string, maxBytes int) string {
 	if totalBytes <= maxBytes {
 		return data
 	}
+	// Skip whole runes until at least bytesToSkip bytes are gone. A rune that
+	// straddles the cut is skipped too, so the suffix never exceeds maxBytes.
 	bytesToSkip := totalBytes - maxBytes
-	var skipped, start int
-	for start < len(data) {
+	start := 0
+	for start < bytesToSkip {
 		_, n := utf8.DecodeRuneInString(data[start:])
-		if skipped+n > bytesToSkip {
-			break
-		}
-		skipped += n
 		start += n
 	}
 	return data[start:]
