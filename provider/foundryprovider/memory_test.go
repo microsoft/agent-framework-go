@@ -171,6 +171,115 @@ func TestNewMemoryProviderStoreFiltersDefaultToExternalOnlyRequestAndPassThrough
 	}
 }
 
+// Static (user-profile) memories are fetched once per session with an item-less
+// search and prepended to the contextual memories on every turn, matching the
+// Python provider.
+func TestMemoryProviderInjectsStaticMemories(t *testing.T) {
+	transport := &recordingTransport{}
+	transport.handle = func(req *http.Request, body string) (*http.Response, error) {
+		// A populated items array marks the contextual search; the item-less
+		// static search sends no items.
+		if strings.Contains(body, `"items":[{`) {
+			return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"contextual memory","kind":"procedural","memory_id":"mem_c","scope":"user-456","updated_at":1}}]}`), nil
+		}
+		return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"static profile","kind":"user_profile","memory_id":"mem_s","scope":"user-456","updated_at":1}}]}`), nil
+	}
+	provider := foundryprovider.NewMemoryProvider(validEndpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+		ClientOptions: azcore.ClientOptions{Transport: transport},
+		ContextPrompt: new("Memories:"),
+	})
+	session := &agent.Session{}
+
+	// First turn: item-less static search + contextual search; both surfaced.
+	messages, _, err := provider.Invoking(t.Context(), agent.InvokingContext{
+		Messages: []*message.Message{message.NewText("what do you remember?")},
+		Options:  []agent.Option{agent.WithSession(session)},
+	})
+	if err != nil {
+		t.Fatalf("Invoking error = %v", err)
+	}
+	// Static memories are prepended before the contextual ones, so assert order,
+	// not just presence.
+	if ctx := messagesString(messages); !strings.Contains(ctx, "static profile\ncontextual memory") {
+		t.Fatalf("first-turn context = %q, want static memory prepended before contextual", ctx)
+	}
+
+	// Second turn: static is cached, so no second item-less search is issued,
+	// but the static memory is still prepended.
+	messages, _, err = provider.Invoking(t.Context(), agent.InvokingContext{
+		Messages: []*message.Message{message.NewText("again")},
+		Options:  []agent.Option{agent.WithSession(session)},
+	})
+	if err != nil {
+		t.Fatalf("Invoking error = %v", err)
+	}
+	if ctx := messagesString(messages); !strings.Contains(ctx, "static profile") {
+		t.Fatalf("second-turn context = %q, want static memory prepended", ctx)
+	}
+
+	// One item-less static search total (turn 1) + one contextual search per turn.
+	itemless := 0
+	for _, r := range transport.Requests() {
+		if !strings.Contains(r.Body, `"items":[{`) {
+			itemless++
+		}
+	}
+	if itemless != 1 {
+		t.Fatalf("item-less static searches = %d, want 1 (cached after first turn)", itemless)
+	}
+}
+
+// A failed item-less static search is attempted only once per session: the
+// provider caches an empty static list and proceeds, matching the Python
+// provider's one-shot semantics (test_static_memories_only_retrieved_once).
+func TestMemoryProviderStaticSearchFailureNotRetried(t *testing.T) {
+	transport := &recordingTransport{}
+	transport.handle = func(req *http.Request, body string) (*http.Response, error) {
+		if strings.Contains(body, `"items":[{`) {
+			return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"contextual memory","kind":"procedural","memory_id":"mem_c","scope":"user-456","updated_at":1}}]}`), nil
+		}
+		return jsonResponse(req, http.StatusInternalServerError, `{"error":{"code":"InternalError"}}`), nil
+	}
+	provider := foundryprovider.NewMemoryProvider(validEndpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+		// Disable the SDK's own retry policy so each provider-level search is
+		// exactly one recorded request.
+		ClientOptions: azcore.ClientOptions{Transport: transport, Retry: policy.RetryOptions{MaxRetries: -1}},
+		ContextPrompt: new("Memories:"),
+	})
+	session := &agent.Session{}
+
+	for turn := 1; turn <= 2; turn++ {
+		messages, _, err := provider.Invoking(t.Context(), agent.InvokingContext{
+			Messages: []*message.Message{message.NewText("turn")},
+			Options:  []agent.Option{agent.WithSession(session)},
+		})
+		if err != nil {
+			t.Fatalf("turn %d Invoking error = %v", turn, err)
+		}
+		if ctx := messagesString(messages); !strings.Contains(ctx, "contextual memory") {
+			t.Fatalf("turn %d context = %q, want contextual memories despite static failure", turn, ctx)
+		}
+	}
+
+	itemless := 0
+	for _, r := range transport.Requests() {
+		if !strings.Contains(r.Body, `"items":[{`) {
+			itemless++
+		}
+	}
+	if itemless != 1 {
+		t.Fatalf("item-less static searches = %d, want 1 (failure cached, not retried)", itemless)
+	}
+}
+
+func messagesString(messages []*message.Message) string {
+	var b strings.Builder
+	for _, m := range messages {
+		b.WriteString(m.String())
+	}
+	return b.String()
+}
+
 func TestMemoryProviderPanicsWhenScopeIsEmptyOnUse(t *testing.T) {
 	provider := foundryprovider.NewMemoryProvider(validEndpoint, validCredential, "memory", func(*agent.Session) string { return " " }, foundryprovider.MemoryProviderConfig{})
 	assertPanics(t, func() {
@@ -270,15 +379,23 @@ func TestMemoryProviderThreadsPreviousSearchID(t *testing.T) {
 		}
 	}
 
-	requests := transport.Requests()
-	if len(requests) != 2 {
-		t.Fatalf("request count = %d, want 2", len(requests))
+	// Filter to the contextual (item-bearing) searches; the static
+	// (user-profile) search issued once per session is item-less and does not
+	// participate in incremental search-id threading.
+	var contextual []string
+	for _, r := range transport.Requests() {
+		if strings.Contains(r.Body, `"items":[{`) {
+			contextual = append(contextual, r.Body)
+		}
 	}
-	if got := jsonMap(t, requests[0].Body)["previous_search_id"]; got != nil {
-		t.Fatalf("first request previous_search_id = %#v, want absent", got)
+	if len(contextual) != 2 {
+		t.Fatalf("contextual request count = %d, want 2", len(contextual))
 	}
-	if got := jsonMap(t, requests[1].Body)["previous_search_id"]; got != "search_1" {
-		t.Fatalf("second request previous_search_id = %#v, want search_1", got)
+	if got := jsonMap(t, contextual[0])["previous_search_id"]; got != nil {
+		t.Fatalf("first contextual request previous_search_id = %#v, want absent", got)
+	}
+	if got := jsonMap(t, contextual[1])["previous_search_id"]; got != "search_1" {
+		t.Fatalf("second contextual request previous_search_id = %#v, want search_1", got)
 	}
 }
 
@@ -626,3 +743,124 @@ func TestMemoryProviderEnsureStoredMemoriesDeletedPanicsWhenScopeIsEmpty(t *test
 }
 
 func validScope(*agent.Session) string { return "user-456" }
+
+// Deleting a scope's stored memories must also drop the session's cached static
+// memories, so the next turn does not inject a profile that no longer exists.
+func TestMemoryProviderEnsureStoredMemoriesDeletedClearsStaticCache(t *testing.T) {
+	for _, deleteStatus := range []int{http.StatusOK, http.StatusNotFound} {
+		t.Run(http.StatusText(deleteStatus), func(t *testing.T) {
+			deleted := false
+			transport := &recordingTransport{}
+			transport.handle = func(req *http.Request, _ string) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, ":delete_scope") {
+					deleted = true
+					return jsonResponse(req, deleteStatus, `{"deleted_count":1}`), nil
+				}
+				if deleted {
+					return jsonResponse(req, http.StatusOK, `{"memories":[]}`), nil
+				}
+				return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"static profile","kind":"user_profile","memory_id":"mem_s","scope":"user-456","updated_at":1}}]}`), nil
+			}
+			provider := foundryprovider.NewMemoryProvider(validEndpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+				ClientOptions: azcore.ClientOptions{Transport: transport},
+				ContextPrompt: new("Memories:"),
+			})
+			session := &agent.Session{}
+			invoke := func() string {
+				t.Helper()
+				messages, _, err := provider.Invoking(t.Context(), agent.InvokingContext{
+					Messages: []*message.Message{message.NewText("hello")},
+					Options:  []agent.Option{agent.WithSession(session)},
+				})
+				if err != nil {
+					t.Fatalf("Invoking error = %v", err)
+				}
+				return messagesString(messages)
+			}
+
+			if ctx := invoke(); !strings.Contains(ctx, "static profile") {
+				t.Fatalf("context before delete = %q, want static profile", ctx)
+			}
+			if err := provider.EnsureStoredMemoriesDeleted(t.Context(), session); err != nil {
+				t.Fatalf("EnsureStoredMemoriesDeleted error = %v", err)
+			}
+			if ctx := invoke(); strings.Contains(ctx, "static profile") {
+				t.Fatalf("context after delete = %q, want deleted static profile not injected", ctx)
+			}
+		})
+	}
+}
+
+// A caller cancellation during the static search must surface the error and
+// leave the session uninitialized, so a later turn fetches the static profile.
+func TestMemoryProviderStaticSearchCallerCancellationNotCached(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	canceled := false
+	transport := &recordingTransport{}
+	transport.handle = func(req *http.Request, _ string) (*http.Response, error) {
+		if !canceled {
+			canceled = true
+			cancel()
+			return nil, context.Canceled
+		}
+		return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"static profile","kind":"user_profile","memory_id":"mem_s","scope":"user-456","updated_at":1}}]}`), nil
+	}
+	provider := foundryprovider.NewMemoryProvider(validEndpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+		ClientOptions: azcore.ClientOptions{Transport: transport},
+		ContextPrompt: new("Memories:"),
+	})
+	session := &agent.Session{}
+
+	// No contextual search items, so only the static search runs.
+	_, _, err := provider.Invoking(ctx, agent.InvokingContext{Options: []agent.Option{agent.WithSession(session)}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Invoking error = %v, want context.Canceled", err)
+	}
+
+	messages, _, err := provider.Invoking(t.Context(), agent.InvokingContext{Options: []agent.Option{agent.WithSession(session)}})
+	if err != nil {
+		t.Fatalf("Invoking error = %v", err)
+	}
+	if got := messagesString(messages); !strings.Contains(got, "static profile") {
+		t.Fatalf("context after cancellation = %q, want static profile fetched on the next turn", got)
+	}
+}
+
+// Store names are scoped to a Foundry project, so two providers sharing a
+// session, store name and scope but targeting different project endpoints must
+// not reuse each other's static memories.
+func TestMemoryProviderStaticCacheScopedByProjectEndpoint(t *testing.T) {
+	newProvider := func(endpoint, profile string) (*foundryprovider.MemoryProvider, *recordingTransport) {
+		transport := &recordingTransport{}
+		transport.handle = func(req *http.Request, _ string) (*http.Response, error) {
+			return jsonResponse(req, http.StatusOK, `{"memories":[{"memory_item":{"content":"`+profile+`","kind":"user_profile","memory_id":"mem_s","scope":"user-456","updated_at":1}}]}`), nil
+		}
+		return foundryprovider.NewMemoryProvider(endpoint, validCredential, "memory", validScope, foundryprovider.MemoryProviderConfig{
+			ClientOptions: azcore.ClientOptions{Transport: transport},
+			ContextPrompt: new("Memories:"),
+		}), transport
+	}
+	first, _ := newProvider("https://project-a.example.test", "profile from project a")
+	second, secondTransport := newProvider("https://project-b.example.test", "profile from project b")
+	session := &agent.Session{}
+
+	for _, tc := range []struct {
+		provider *foundryprovider.MemoryProvider
+		want     string
+	}{
+		{first, "profile from project a"},
+		{second, "profile from project b"},
+	} {
+		messages, _, err := tc.provider.Invoking(t.Context(), agent.InvokingContext{Options: []agent.Option{agent.WithSession(session)}})
+		if err != nil {
+			t.Fatalf("Invoking error = %v", err)
+		}
+		if got := messagesString(messages); !strings.Contains(got, tc.want) || strings.Count(got, "profile from") != 1 {
+			t.Fatalf("context = %q, want only %q", got, tc.want)
+		}
+	}
+	if n := len(secondTransport.Requests()); n != 1 {
+		t.Fatalf("second provider requests = %d, want 1 static search of its own project", n)
+	}
+}
