@@ -770,6 +770,59 @@ func TestFileSource_ScalarDescriptionWithChompingIndicator_ParsesValue(t *testin
 	}
 }
 
+func TestFileSource_BlockScalarTrailingBlankLines_RespectChomping(t *testing.T) {
+	tests := []struct {
+		name      string
+		indicator string
+		blanks    int
+		expected  string
+	}{
+		{name: "literal strip one blank", indicator: "|-", blanks: 1, expected: "Line one\nLine two"},
+		{name: "literal strip two blanks", indicator: "|-", blanks: 2, expected: "Line one\nLine two"},
+		{name: "literal clip one blank", indicator: "|", blanks: 1, expected: "Line one\nLine two"},
+		{name: "literal clip two blanks", indicator: "|", blanks: 2, expected: "Line one\nLine two"},
+		{name: "literal keep zero blanks", indicator: "|+", blanks: 0, expected: "Line one\nLine two\n"},
+		{name: "literal keep one blank", indicator: "|+", blanks: 1, expected: "Line one\nLine two\n\n"},
+		{name: "literal keep two blanks", indicator: "|+", blanks: 2, expected: "Line one\nLine two\n\n\n"},
+		{name: "folded strip one blank", indicator: ">-", blanks: 1, expected: "Line one Line two"},
+		{name: "folded strip two blanks", indicator: ">-", blanks: 2, expected: "Line one Line two"},
+		{name: "folded clip one blank", indicator: ">", blanks: 1, expected: "Line one Line two"},
+		{name: "folded keep zero blanks", indicator: ">+", blanks: 0, expected: "Line one Line two\n"},
+		{name: "folded keep one blank", indicator: ">+", blanks: 1, expected: "Line one Line two\n\n"},
+		{name: "folded keep two blanks", indicator: ">+", blanks: 2, expected: "Line one Line two\n\n\n"},
+	}
+
+	for _, tt := range tests {
+		for _, newline := range []string{"\n", "\r\n"} {
+			t.Run(fmt.Sprintf("%s/%q", tt.name, newline), func(t *testing.T) {
+				lines := []string{
+					"---",
+					"name: trailing-blank-skill",
+					"description: " + tt.indicator,
+					"  Line one",
+					"  Line two",
+				}
+				for range tt.blanks {
+					lines = append(lines, "")
+				}
+				lines = append(lines, "license: MIT", "---", "Body text.")
+
+				source := rawSkillSource("trailing-blank-skill", strings.Join(lines, newline), fsskills.SourceOptions{})
+				loaded := loadFileSkills(t, source)
+				if len(loaded) != 1 {
+					t.Fatalf("expected 1 skill, got %d", len(loaded))
+				}
+				if got := loaded[0].Frontmatter.Description; got != tt.expected {
+					t.Fatalf("description = %q, want %q", got, tt.expected)
+				}
+				if got := loaded[0].Frontmatter.License; got != "MIT" {
+					t.Fatalf("license = %q, want %q", got, "MIT")
+				}
+			})
+		}
+	}
+}
+
 func TestFileSource_ParsesOptionalFrontmatterFields(t *testing.T) {
 	root := t.TempDir()
 	createSkillDirRaw(t, root, "meta-skill", strings.Join([]string{

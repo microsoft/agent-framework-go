@@ -502,6 +502,11 @@ func foldYamlBlockScalar(indicator string, blockLines []string) string {
 	for len(blockLines) > 0 && blockLines[0] == "" {
 		blockLines = blockLines[1:]
 	}
+	trailingBlanks := 0
+	for len(blockLines) > 0 && blockLines[len(blockLines)-1] == "" {
+		trailingBlanks++
+		blockLines = blockLines[:len(blockLines)-1]
+	}
 	scalarStyle := indicator[0]
 	keepTrailingNewline := len(indicator) > 1 && indicator[1] == '+'
 	normalizedLines := normalizeIndentedLines(blockLines)
@@ -514,7 +519,7 @@ func foldYamlBlockScalar(indicator string, blockLines []string) string {
 	}
 
 	if keepTrailingNewline {
-		return parsedValue + "\n"
+		return parsedValue + strings.Repeat("\n", trailingBlanks+1)
 	}
 	return parsedValue
 }
