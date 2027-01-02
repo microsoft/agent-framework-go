@@ -1016,6 +1016,71 @@ func TestNewProvider_SourceStampsGeneratedMessages(t *testing.T) {
 	}
 }
 
+func TestContextProvider_RepeatedReplyAfterTruncation(t *testing.T) {
+	provider := compaction.NewContextProvider(compaction.ContextProviderConfig{
+		Strategy: &compaction.TruncationStrategy{
+			Trigger:                compaction.TokensExceed(16),
+			Target:                 compaction.TokensBelow(5),
+			MinimumPreservedGroups: new(2),
+		},
+	})
+	session := agent.WithSession(agenttest.CreateSession())
+	history := []*message.Message{
+		textMessage(message.RoleUser, strings.Repeat("x", 200)),
+		textMessage(message.RoleAssistant, "Working."),
+		textMessage(message.RoleUser, "old task"),
+		textMessage(message.RoleAssistant, "old note"),
+		textMessage(message.RoleUser, "new task"),
+		textMessage(message.RoleAssistant, "Working."),
+	}
+	want := []string{"new task", "Working."}
+	check := func(input []*message.Message, want []string) {
+		t.Helper()
+		got, _, err := invokeProvider(provider, t.Context(), input, session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if texts := messageTexts(got); !slices.Equal(texts, want) {
+			t.Fatalf("model input = %q, want %q", texts, want)
+		}
+	}
+	check(history, want)
+	check(history, want)
+	next := textMessage(message.RoleUser, "next ask")
+	check(append(history, next), append(want, "next ask"))
+
+	// Feed back the projection with enough new messages that a repeat of
+	// "next ask" also lands at the end position of the previous full history.
+	projected := []*message.Message{
+		history[4], history[5], next,
+		textMessage(message.RoleAssistant, "yes"),
+		textMessage(message.RoleUser, "why"),
+		textMessage(message.RoleAssistant, "yes"),
+		textMessage(message.RoleUser, "next ask"),
+	}
+	check(projected, messageTexts(projected))
+
+	// A summary supplied by the caller is part of the full history on replay,
+	// even after truncation excludes the turn containing it.
+	withSummarySession := agenttest.CreateSession()
+	session = agent.WithSession(withSummarySession)
+	summary := textMessage(message.RoleAssistant, "progress so far")
+	summary.AdditionalProperties = map[string]any{"_is_summary": true}
+	withSummary := slices.Insert(slices.Clone(history), 2, summary)
+	check(withSummary, want)
+	data, err := json.Marshal(withSummarySession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := agenttest.CreateSession()
+	if err := json.Unmarshal(data, restored); err != nil {
+		t.Fatal(err)
+	}
+	session = agent.WithSession(restored)
+	check(withSummary, want)
+	check(append(withSummary, next), append(want, "next ask"))
+}
+
 func TestNewProvider_DoesNotStoreGeneratedSummaryInHistory(t *testing.T) {
 	options := []agent.Option{agent.WithSession(agenttest.CreateSession())}
 	history := agent.NewInMemoryHistoryProvider(agent.InMemoryHistoryProviderConfig{

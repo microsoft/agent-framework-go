@@ -263,17 +263,75 @@ func TestMessageIndex_UpdatePreservesStateFromCompactedProjection(t *testing.T) 
 	}
 
 	messages := slices.Clone(index.IncludedMessages())
-	messages = append(messages, textMessage(message.RoleUser, "u4"), textMessage(message.RoleAssistant, "a4"))
+	// The new reply repeats the last retained reply, after a generated summary.
+	messages = append(messages, textMessage(message.RoleUser, "u4"), textMessage(message.RoleAssistant, "a3"))
 	index.Update(messages)
 
 	if got, want := index.TotalGroupCount(), 9; got != want {
 		t.Fatalf("expected compacted state to be preserved, got %d groups want %d", got, want)
 	}
-	if got, want := messageTexts(index.IncludedMessages()), []string{"[Summary]\nolder context", "u3", "a3", "u4", "a4"}; !slices.Equal(got, want) {
+	if got, want := messageTexts(index.IncludedMessages()), []string{"[Summary]\nolder context", "u3", "a3", "u4", "a3"}; !slices.Equal(got, want) {
 		t.Fatalf("unexpected included messages: got %v want %v", got, want)
 	}
 	if !index.Groups[1].IsExcluded || !index.Groups[2].IsExcluded {
 		t.Fatal("expected previous exclusion state to be preserved")
+	}
+}
+
+func TestMessageIndex_UpdateIdenticalExchanges(t *testing.T) {
+	exchange := func() []*message.Message {
+		return []*message.Message{
+			textMessage(message.RoleUser, "continue"),
+			textMessage(message.RoleAssistant, "Working."),
+		}
+	}
+	full := append(exchange(), exchange()...)
+	index := compaction.CreateMessageIndex(full, nil)
+	for _, group := range index.TurnGroups(1) {
+		group.IsExcluded = true
+	}
+	retained := index.IncludedMessages()
+	index.Update(full)
+	if got := index.IncludedMessages(); !slices.Equal(got, retained) {
+		t.Fatalf("full-history retry returned %d messages, want the retained exchange", len(got))
+	}
+
+	projected := append(retained, exchange()...)
+	index.Update(projected)
+	if got := index.IncludedMessages(); !slices.Equal(got, projected) {
+		t.Fatalf("compacted replay returned %d messages, want the retained and new exchanges", len(got))
+	}
+}
+
+func TestMessageIndex_UpdateWithTrailingSummary(t *testing.T) {
+	summary := textMessage(message.RoleAssistant, "Done")
+	summary.AdditionalProperties = map[string]any{"_is_summary": true}
+	history := append(turnMessages(1), summary)
+	index := compaction.CreateMessageIndex(history, nil)
+
+	index.Update(history)
+	if got := index.TotalMessageCount(); got != len(history) {
+		t.Fatalf("retry returned %d messages, want %d", got, len(history))
+	}
+
+	// An ordinary reply can have the same text as the summary.
+	full := append(turnMessages(1), textMessage(message.RoleAssistant, "Done"))
+	index.Update(full)
+	if got := index.IncludedMessages(); !slices.Equal(got, full) {
+		t.Fatal("replacing the caller-supplied summary should rebuild with the ordinary reply")
+	}
+
+	// A generated summary can end the projection while the full history ends
+	// one message earlier. Replaying the projection must consume the summary.
+	index = compaction.CreateMessageIndex(full, nil)
+	index.AddGroup(compaction.GroupKindSummary, []*message.Message{summary}, new(1))
+	projected := index.IncludedMessages()
+	index.Update(projected)
+	if got := index.IncludedMessages(); !slices.Equal(got, projected) {
+		t.Fatalf("generated summary replay returned %d messages, want %d", len(got), len(projected))
+	}
+	if got := index.RawMessageCount(); got != len(full) {
+		t.Fatalf("raw messages after generated summary replay = %d, want %d", got, len(full))
 	}
 }
 
