@@ -341,19 +341,27 @@ func (h *subworkflowHostExecutor) checkAndUnqualifyResponse(response *workflow.E
 	if response == nil {
 		return nil, false
 	}
-	if original, ok := h.pendingResponsePorts.LoadAndDelete(response.RequestID); ok {
+	prefix := h.id + "."
+	if original, ok := h.pendingResponsePorts.Load(response.RequestID); ok {
+		// Validate the qualified port ID before consuming the pending entry so a
+		// mismatched response cannot discard or rewrite an in-flight request.
+		if response.PortInfo.PortID != prefix+original.PortID {
+			return nil, false
+		}
+		if !h.pendingResponsePorts.CompareAndDelete(response.RequestID, original) {
+			return nil, false
+		}
 		unqualified := *response
 		unqualified.PortInfo = original
 		return &unqualified, true
 	}
 
-	prefix := h.id + "."
 	if !strings.HasPrefix(response.PortInfo.PortID, prefix) {
 		return nil, false
 	}
 	unqualified := *response
 	unqualified.PortInfo = response.PortInfo
-	unqualified.PortInfo.PortID = strings.TrimPrefix(response.PortInfo.PortID, h.id+".")
+	unqualified.PortInfo.PortID = strings.TrimPrefix(response.PortInfo.PortID, prefix)
 	return &unqualified, true
 }
 
