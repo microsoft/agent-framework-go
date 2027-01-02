@@ -378,6 +378,9 @@ func buildCompletionParams(model string, messages []*message.Message, opts []age
 	for tl := range agent.AllOptions(opts, agent.WithTool) {
 		switch tl := tl.(type) {
 		case *hostedtool.WebSearch:
+			// The SDK omits empty options, which would leave web search off, so
+			// set the API's default context size.
+			params.WebSearchOptions.SearchContextSize = cmp.Or(params.WebSearchOptions.SearchContextSize, "medium")
 			if location, ok := tl.AdditionalProperties["user_location"]; ok {
 				if location, ok := location.(map[string]string); ok {
 					if city, ok := location["city"]; ok && city != "" {
