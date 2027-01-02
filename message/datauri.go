@@ -3,6 +3,7 @@
 package message
 
 import (
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"mime"
@@ -158,17 +159,11 @@ func validateURIContentURI(rawURI string) error {
 }
 
 func inferMediaTypeFromURI(rawURI string) string {
-	pathPart := rawURI
-	if parsed, err := url.Parse(rawURI); err == nil {
-		if parsed.Path != "" {
-			pathPart = parsed.Path
-		} else if parsed.Opaque != "" {
-			pathPart = parsed.Opaque
-		}
+	parsed, err := url.Parse(rawURI)
+	if err != nil {
+		return uriContentDefaultMediaType
 	}
-	if i := strings.IndexAny(pathPart, "?#"); i >= 0 {
-		pathPart = pathPart[:i]
-	}
+	pathPart := cmp.Or(parsed.Path, parsed.Opaque)
 	if ext := path.Ext(pathPart); ext != "" {
 		if mediaType := mime.TypeByExtension(ext); mediaType != "" {
 			if parsed, _, err := mime.ParseMediaType(mediaType); err == nil {

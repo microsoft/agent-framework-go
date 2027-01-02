@@ -559,28 +559,26 @@ func TestDataContentUnmarshalPreservesInvalidPercentEscapes(t *testing.T) {
 }
 
 func TestNewURIContentInfersMediaType(t *testing.T) {
-	content, err := message.NewURIContent("https://example.com/images/chart.png?size=large", "")
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		uri  string
+		want string
+	}{
+		{"https://example.com/images/chart.png?size=large", "image/png"},
+		{"https://example.com/images/chart%231.png?size=large#preview", "image/png"},
+		{"https://example.com/images/chart%3F.png?size=large#preview", "image/png"},
+		{"https://example.com/download", "application/octet-stream"},
+		{"https://files.png", "application/octet-stream"},
+		{"custom:chart.png?size=large", "image/png"},
+		{"data:image/png;base64,iVBORw0KGgo=", "image/png"},
 	}
-	if content.MediaType != "image/png" {
-		t.Fatalf("MediaType = %q, want image/png", content.MediaType)
-	}
-
-	content, err = message.NewURIContent("https://example.com/download", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if content.MediaType != "application/octet-stream" {
-		t.Fatalf("MediaType = %q, want application/octet-stream", content.MediaType)
-	}
-
-	content, err = message.NewURIContent("data:image/png;base64,iVBORw0KGgo=", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if content.MediaType != "image/png" {
-		t.Fatalf("MediaType = %q, want image/png", content.MediaType)
+	for _, tt := range tests {
+		content, err := message.NewURIContent(tt.uri, "")
+		if err != nil {
+			t.Fatalf("NewURIContent(%q): %v", tt.uri, err)
+		}
+		if content.MediaType != tt.want {
+			t.Errorf("NewURIContent(%q).MediaType = %q, want %q", tt.uri, content.MediaType, tt.want)
+		}
 	}
 }
 
